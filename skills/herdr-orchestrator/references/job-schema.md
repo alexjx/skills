@@ -8,11 +8,13 @@ Before every send, keep only what the target needs to execute, verify, or unbloc
 
 Required information may be direct (inline) or indirect (already in accessible files). For indirect context, give a path and relevant section, symbol, or lines; pin a revision when correctness depends on it. Do not copy content the recipient can read there. Keep the assigned action and completion route explicit so the recipient knows what to do and where to find its inputs.
 
-Choose the format by task complexity, not just message length. Simple tasks may be inline. Very complex tasks must keep detailed instructions, dependencies, criteria, and context in files; the message carries only the action, precise references, required identifiers, and completion route. Reuse existing documents; create a focused task file only for missing details. Apply the same rule to complex results and review findings.
+Prefer inline context, including several paragraphs when needed to make the task understandable. Neither complexity nor length alone requires a file. Use files only when necessary for substantial artifacts, details that make the message unwieldy, or durable shared/recovery context. Reuse existing files before creating a task document. When referencing a file, keep enough context inline to explain the action, required inputs, and completion route. Apply this to tasks, results, and findings.
 
 The fields below are a checklist, not a reason to repeat known information: reference unchanged context already supplied to that recipient and send the task-specific additions. A new recipient needs complete relevant context, inline or through file references. If a referenced file is inaccessible or lacks essential information, request it with BLOCKED rather than guessing.
 
 ## Three messages
+
+Format for human reading, not as a rigid form: use a clear subject, labels for metadata, paragraphs for context, and short headings when helpful. Use unnumbered bullets when presenting an actual list of steps, findings, checks, or references, with one item per bullet. Keep sequential items in execution order. Do not bullet every field or sentence, or combine list items with semicolons. Omit unnecessary fields rather than filling the template mechanically.
 
 | Message | Purpose | Required content |
 | --- | --- | --- |
@@ -21,6 +23,25 @@ The fields below are a checklist, not a reason to repeat known information: refe
 | BLOCKED | Work cannot proceed or context/routing is missing. | Missing information or decision, affected work, evidence, and requested help. Send to orchestrator. |
 
 All messages carry job/item, sender Agent ID, and a stable message ID (include round when useful). Use selected runtime send commands and concise plain text, not JSON envelopes. Resolve identities from context or let orchestrator assign IDs and record address mappings.
+
+Example RESULT:
+
+```text
+Message: RESULT
+Job/item: j42/parser
+Message ID: parser.r2.result
+From: coder-1
+Candidate: <full base SHA>..<full head SHA>
+```
+
+Implementation complete. Review the candidate against the assigned criteria.
+
+Checks:
+
+- Parser regression tests passed.
+- Export round-trip tests passed.
+
+Check pending user requests when this chain returns to orchestrator.
 
 Only orchestrator knows the whole workflow. Every TASK specifies the completion recipient's role, ID, verified address, and receiving action. Workers/coders send RESULT to the assigned reviewer; if none is known, return to orchestrator. The orchestrator supplies sufficient review context: relevant user goal, criteria, plan/design, candidate artifacts, evidence, and onward route. Reviewer requests missing context with BLOCKED and defers judgment.
 
@@ -40,7 +61,7 @@ Use runtime inspection for readiness and documented recovery for busy receivers 
 
 ## Files and checkpoints
 
-Use files only for large/complex evidence or recovery. Keep plans in `.agents/plans/`, artifacts in `.agents/tasks/<job-id>/` in the coordinating checkout; provide accessible absolute paths. Keep decision, exact commit, key evidence, and next action inline. Checkpoints capture routes, rounds, handled events, accepted heads, and pending actions. Prefer Markdown unless a real consumer requires structured data.
+Use files only when necessary for substantial artifacts, unwieldy details, or shared/recovery context. Keep plans in `.agents/plans/`, artifacts in `.agents/tasks/<job-id>/` in the coordinating checkout; provide accessible absolute paths. Keep decision, exact commit, key evidence, and next action inline. Checkpoints capture routes, rounds, handled events, accepted heads, and pending actions. Prefer Markdown unless a real consumer requires structured data.
 
 ## Progress and repetition
 

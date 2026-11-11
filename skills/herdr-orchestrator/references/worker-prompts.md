@@ -1,26 +1,40 @@
 # Role prompts
 
-Follow the [content rule](job-schema.md#required-information-only): simple assignments may be inline; very complex assignments must put their details in accessible files. The message contains only the action, precise references, required identifiers, and completion route. Omit selection/routing rationale and internal deliberation. Roles may share an agent; use local transitions instead of self-messages.
+Follow the [content rule](job-schema.md#required-information-only). Prefer readable inline assignments with sufficient context, even when longer. Use files only when necessary, not automatically for complex tasks. Omit selection/routing rationale and internal deliberation. Roles may share an agent; use local transitions instead of self-messages.
 
 ## Assignment template
 
-Use this inline for simple tasks or as the task-file structure for very complex tasks; do not paste a complex task file into the message.
+Use this as a content checklist, not a rigid message format. Present the actual message with readable labels, paragraphs, and headings. Add bullets only for actual lists. Keep context inline unless a file is necessary.
 
 ```text
+Message: TASK
 Job/item: <IDs>
-Agent: <stable Agent ID, name, verified runtime address>
-Role(s): <confirmed responsibilities>
-Task: <scope, dependencies, acceptance criteria, expected output>
-Workspace/base: <absolute path, full starting SHA>
-Dispatcher: <requesting agent ID and verified address>
-Completion route: <recipient role, ID, verified address and receiving task; fallback: orchestrator>
-Review context: <user goal, scope/criteria, design/plan, artifacts/evidence, onward route; orchestrator supplies to reviewer>
-Runtime: <herdr-core/hc or herdr/herdr; official skill source; verified machine/session>
-Startup: load the pinned official skill and verify runtime context; report mismatches to dispatcher. Wait silently or start assigned work; no readiness acknowledgement.
-Completion: send one RESULT with outcome, evidence, and next action to the named recipient. Carry "Check pending work from the user's requests" through the chain back to orchestrator; no duplicate completion report or separate query. If unable to proceed, send BLOCKED to orchestrator.
+Message ID: <stable ID>
+From: <sender Agent ID>
+Assigned agent: <Agent ID and verified address>
+Role: <confirmed responsibility>
+Action: <assigned work or task-file reference>
+Acceptance criteria: <required checks or reference>
+Inputs: <relevant files and sections>
+Workspace: <absolute path>
+Base: <full starting SHA when applicable>
+Orchestrator: <Agent ID and verified address>
+Completion recipient: <role, Agent ID and verified address>
+Next action: <what the completion recipient must do>
+Runtime: <selected runtime and official skill source>
+Context: <verified machine/session>
 ```
 
-Use the template as a checklist; omit inapplicable fields. Supply required context inline or reference accessible files by path and relevant section/symbol/lines, with a revision when needed; do not duplicate their contents. A new recipient must have enough information to act through either route. Resolve Agent ID from context; otherwise the orchestrator assigns one and records its address mapping. Use the existing workspace when alone; separate writable worktrees only for concurrent agents. Include relevant role instructions below, not every role's prompt.
+Include startup and completion rules only when not already supplied to the recipient:
+
+- Load the pinned runtime skill and verify context before acting.
+- Start assigned work silently. Send no readiness acknowledgement.
+- Send one RESULT to the completion recipient with evidence and next action.
+- Carry the pending-work query back to orchestrator in the result chain.
+- Send BLOCKED to orchestrator if required information is missing.
+
+
+Use natural prose for the task and context, labels for metadata, and headings when helpful. Use bullets only for actual lists, such as multiple acceptance criteria or input references. Use the template as a checklist and omit inapplicable fields. Supply required context inline or reference accessible files by path and relevant section/symbol/lines, with a revision when needed; do not duplicate their contents. A new recipient must have enough information to act through either route. Resolve Agent ID from context; otherwise the orchestrator assigns one and records its address mapping. Use the existing workspace when alone; separate writable worktrees only for concurrent agents. Include relevant role instructions below, not every role's prompt.
 
 ## Orchestrator (coordinator/dispatcher)
 

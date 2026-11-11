@@ -2,6 +2,16 @@
 
 Use the confirmed workflow; these defaults describe coding jobs. For other work, substitute suitable versioned artifacts for Git SHAs. Shared roles retain all acceptance checks.
 
+## Required information only
+
+Before every send, keep only what the target needs to execute, verify, or unblock its assigned action. The orchestrator decides what each recipient needs; do not send why that recipient was selected, routing rationale, internal deliberation, unrelated job history, or the full workflow. Include relevant goals, constraints, inputs/artifact locations, criteria, evidence, and completion route so the recipient can act without guessing. Technical facts needed to understand a design or failure remain required context.
+
+Required information may be direct (inline) or indirect (already in accessible files). For indirect context, give a path and relevant section, symbol, or lines; pin a revision when correctness depends on it. Do not copy content the recipient can read there. Keep the assigned action and completion route explicit so the recipient knows what to do and where to find its inputs.
+
+Choose the format by task complexity, not just message length. Simple tasks may be inline. Very complex tasks must keep detailed instructions, dependencies, criteria, and context in files; the message carries only the action, precise references, required identifiers, and completion route. Reuse existing documents; create a focused task file only for missing details. Apply the same rule to complex results and review findings.
+
+The fields below are a checklist, not a reason to repeat known information: reference unchanged context already supplied to that recipient and send the task-specific additions. A new recipient needs complete relevant context, inline or through file references. If a referenced file is inaccessible or lacks essential information, request it with BLOCKED rather than guessing.
+
 ## Three messages
 
 | Message | Purpose | Required content |
@@ -12,7 +22,7 @@ Use the confirmed workflow; these defaults describe coding jobs. For other work,
 
 All messages carry job/item, sender Agent ID, and a stable message ID (include round when useful). Use selected runtime send commands and concise plain text, not JSON envelopes. Resolve identities from context or let orchestrator assign IDs and record address mappings.
 
-Only orchestrator knows the whole workflow. Every TASK specifies the completion recipient's role, ID, verified address, and receiving action. Workers/coders send RESULT to the assigned reviewer; if none is known, return to orchestrator. orchestrator supplies full review context: user goal, criteria, plan/design, candidate artifacts, evidence, and onward route. Reviewer requests missing context with BLOCKED and defers judgment.
+Only orchestrator knows the whole workflow. Every TASK specifies the completion recipient's role, ID, verified address, and receiving action. Workers/coders send RESULT to the assigned reviewer; if none is known, return to orchestrator. The orchestrator supplies sufficient review context: relevant user goal, criteria, plan/design, candidate artifacts, evidence, and onward route. Reviewer requests missing context with BLOCKED and defers judgment.
 
 Send **one RESULT per completed assignment/phase** to its named recipient. Do not add a completion status, copy to dispatcher, or send a separate pending-job query. Each chain must eventually return to orchestrator; carry the query “Check pending work from the user's requests” in its results. orchestrator checks pending/blocked/newly unblocked work when that result arrives; orchestrator dispatches eligible jobs.
 

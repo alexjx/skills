@@ -30,6 +30,10 @@ Record the confirmed agreement inline for simple jobs or in `.agents/plans/<job-
 
 ## Run the agreed job
 
+Agent messages must contain only information required for the recipient to perform its assigned action. The orchestrator selects that information; omit why it chose the recipient, routing rationale, internal deliberation, unrelated workflow details, and repeated context. Supply necessary goals, constraints, inputs, evidence, and completion instructions directly or by precise references to accessible files that already contain them. Apply the [message content rule](references/job-schema.md#required-information-only) before every send.
+
+Choose delivery by task complexity: keep simple assignments inline; for very complex tasks, put the detailed assignment and context in accessible files. Send only the action, precise file references, required identifiers, and completion route inline. Reuse existing files where sufficient.
+
 1. Read [message rules](references/job-schema.md) and [role prompts](references/worker-prompts.md). The orchestrator owns the full workflow and supplies each assignment's scope, criteria, context, workspace, and completion recipient with verified Agent ID/address. Derive identities from context or assign stable IDs and record address mappings. Use the existing workspace for a lone agent; separate writable worktrees only for concurrent agents.
 2. Inspect runtime readiness, then send TASK. Workers begin silently. Planning and required technical design precede coding. The orchestrator supplies reviewers the user goal, criteria, plan/design, artifacts, evidence, and onward route.
 3. Each agent sends one RESULT after each assigned task/phase to its named recipient, falling back to the requesting orchestrator. Worker/coder output goes to the assigned reviewer. The result includes evidence and the receiver's next action; it is the completion notification, not a separate status. Every chain returns its outcome to the orchestrator. Do not copy each result to multiple recipients. Missing context, unknown routes, or inability to proceed produce BLOCKED to the orchestrator; defer judgment until resolved.

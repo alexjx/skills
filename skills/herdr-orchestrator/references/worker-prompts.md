@@ -1,8 +1,10 @@
 # Role prompts
 
-Send the assignment inline, including applicable rules from [job-schema.md](job-schema.md). Roles may share an agent; use local transitions instead of self-messages.
+Follow the [content rule](job-schema.md#required-information-only): simple assignments may be inline; very complex assignments must put their details in accessible files. The message contains only the action, precise references, required identifiers, and completion route. Omit selection/routing rationale and internal deliberation. Roles may share an agent; use local transitions instead of self-messages.
 
 ## Assignment template
+
+Use this inline for simple tasks or as the task-file structure for very complex tasks; do not paste a complex task file into the message.
 
 ```text
 Job/item: <IDs>
@@ -18,7 +20,7 @@ Startup: load the pinned official skill and verify runtime context; report misma
 Completion: send one RESULT with outcome, evidence, and next action to the named recipient. Carry "Check pending work from the user's requests" through the chain back to orchestrator; no duplicate completion report or separate query. If unable to proceed, send BLOCKED to orchestrator.
 ```
 
-Resolve Agent ID from context; otherwise the orchestrator assigns one and records its address mapping. Use the existing workspace when alone; separate writable worktrees only for concurrent agents. Include relevant role instructions below, not every role's prompt.
+Use the template as a checklist; omit inapplicable fields. Supply required context inline or reference accessible files by path and relevant section/symbol/lines, with a revision when needed; do not duplicate their contents. A new recipient must have enough information to act through either route. Resolve Agent ID from context; otherwise the orchestrator assigns one and records its address mapping. Use the existing workspace when alone; separate writable worktrees only for concurrent agents. Include relevant role instructions below, not every role's prompt.
 
 ## Orchestrator (coordinator/dispatcher)
 

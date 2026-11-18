@@ -9,6 +9,8 @@ Keep a coordinator responsible for interacting with the user and coordinating th
 
 Before discovering agents or issuing control commands, resolve the runtime using [backend selection](references/backend-selection.md). `herdr-core` (`hc`) and legacy `herdr` (TUI) are incompatible runtimes, not alternative command spellings. Load only the selected official skill for operations. Use it for terminal addressing, startup readiness, direct messaging, and recovery. If its required skill, CLI, session context, or downstream messaging capability is unavailable, surface that setup blocker before starting the job; never fall back to the other runtime.
 
+**Never send messages across Herdr project windows.** Bind the job to the orchestrator's project window and its exact project prefix. Before every send or retry, verify that the recipient is in that window and has the matching prefix. Check the same binding before configuring or recovering any automated sender. If you cannot verify both, keep delivery pending and report the blocker in the current session.
+
 ## Agree on the team and workflow
 
 On the first run for a job, inspect available agents and existing user instructions. Use agent names and stated context to propose responsibilities; names are hints, not authorization. Present one concise proposal for the user to confirm or correct before starting agents or dispatching work:

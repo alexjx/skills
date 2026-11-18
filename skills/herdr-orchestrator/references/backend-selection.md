@@ -20,11 +20,11 @@ Explicit user choice or a resumed job's binding identifies the target, not acces
 1. Read the selected official SKILL.md, or its CLI's `--skill` output if uninstalled; verify the runtime identity. Missing skill/CLI/context/messaging is a blocker, never permission to substitute the other backend.
 2. Follow current official prerequisites/help: `hc --skill` or `herdr --skill`. Bare `herdr` launches/attaches TUI; do not use it for discovery.
 3. TUI requires HERDR_ENV=1 and forbids controlling a focused session from outside Herdr. Core uses HC_TERMINAL_ID and requires a runtime choice outside core. Existing explicit choice satisfies the choice only; never manufacture markers or addresses.
-4. Use documented inspection to verify machine/session, caller context, live agents, and target ownership. Resolve conflicting markers through evidence and intended target, not arbitrary precedence.
+4. Use documented inspection to verify machine/session, caller context, the orchestrator's Herdr project window and exact project prefix, and live agents in that window. Resolve conflicting markers from evidence and intended target, not arbitrary precedence. Limit discovery and recipient selection to that project window, even if the runtime lists agents from other windows.
 
-Record runtime, official skill source, machine/session, and verified addresses in the agreement and every assignment. Addresses are opaque and backend-scoped: never translate pane/terminal IDs, reuse names across servers, or mix runtimes.
+Record runtime, official skill source, machine/session, project window and prefix, and assigned addresses in the agreement and every assignment. Use the documented address verified for that recipient in the bound window. A matching role or unqualified name is insufficient to establish window membership. If an address resolves to another window or its membership is unclear, surface the blocker locally. Addresses are opaque and backend-scoped: never translate pane/terminal IDs, reuse names across servers, or mix runtimes.
 
-Workers load the pinned skill and verify context before acting; report mismatches without executing. On resume/reconnect, revalidate identities and binding before resending. Failed sends do not prove non-delivery; use the selected recovery rules. Runtime changes require an explicit migration decision and fresh discovery.
+Workers load the pinned skill and verify context before acting; report mismatches without executing. On resume or reconnect, revalidate identities, window, and prefix before resending. A failed send does not prove non-delivery; use the selected recovery rules within the bound window. Runtime changes require an explicit migration decision and fresh discovery.
 
 ## Review cases
 

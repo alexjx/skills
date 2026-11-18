@@ -1,0 +1,351 @@
+"""Isolated tests. No hc process or network required."""
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location(
+    "hc_watchdog", Path(__file__).parents[1] / "scripts/hc_watchdog.py")
+w = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = w
+if SPEC.origin and Path(SPEC.origin).exists():
+    SPEC.loader.exec_module(w)
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.gate = w.IdleGate(60, 10)
+        self.idle = {"t1": "idle", "t2": "idle"}
+
+    def test_consecutive_observations(self):
+        for now in range(0, 60, 10):
+            self.assertFalse(self.gate.observe(self.idle, now))
+        self.assertTrue(self.gate.observe(self.idle, 60))
+
+    def test_activity_or_unknown_resets(self):
+        for status in ["working", "blocked", "error", "missing", None]:
+            gate = w.IdleGate(20, 10)
+            gate.observe(self.idle, 0)
+            self.assertFalse(gate.observe({"t1": "idle", "t2": status}, 10))
+            self.assertFalse(gate.observe(self.idle, 20))
+            self.assertTrue(gate.observe(self.idle, 40))
+
+    def test_membership_changes_reset(self):
+        self.gate.observe(self.idle, 0)
+        self.assertFalse(self.gate.observe({**self.idle, "t3": "idle"}, 60))
+
+    def test_sampling_gap_and_empty_set_reset(self):
+        self.gate.observe(self.idle, 0)
+        self.assertFalse(self.gate.observe(self.idle, 300))
+        self.assertFalse(self.gate.observe({}, 310))
+
+
+class FileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.plan = self.root / "plan.md"
+        self.plan.write_text("# Job\n- [x] Implement\n- [x] Verify\n")
+        self.config_path = self.root / "config.json"
+        self.raw = dict(run_id="run-1", core_id="test-core", orchestrator="t1", agents=["t1", "t2"],
+                        label="watchdog-job=run-1", plan=str(self.plan),
+                        completion=str(self.root / "complete.json"),
+                        state=str(self.root / "state.json"))
+        self.config_path.write_text(json.dumps(self.raw))
+        self.config = w.Config.load(self.config_path)
+
+    def test_complete_round_trip_and_plan_changes(self):
+        w.write_completion(self.config, "Unit and integration checks passed")
+        self.assertTrue(w.completion_valid(self.config))
+        self.plan.write_text(self.plan.read_text() + "- [ ] Follow-up\n")
+        self.assertFalse(w.completion_valid(self.config))
+
+    def test_missing_stale_partial_and_invalid_signals(self):
+        self.assertFalse(w.completion_valid(self.config))
+        for data in ["{", "[]", "null", '{}', '{"run_id":"old"}']:
+            self.config.completion.write_text(data)
+            self.assertFalse(w.completion_valid(self.config))
+
+    def test_empty_evidence_not_success(self):
+        with self.assertRaises(ValueError):
+            w.write_completion(self.config, " ")
+
+    def test_no_tasks_pending_tasks_and_fenced_fake_tasks(self):
+        for content in ["# No checklist", "- [ ] Pending", "```md\n- [x] Example\n```"]:
+            self.plan.write_text(content)
+            with self.assertRaises(ValueError):
+                w.write_completion(self.config, "done")
+
+    def test_new_run_rejects_old_signal(self):
+        w.write_completion(self.config, "checks passed")
+        self.raw["run_id"] = "run-2"
+        self.config_path.write_text(json.dumps(self.raw))
+        self.assertFalse(w.completion_valid(w.Config.load(self.config_path)))
+
+    def test_config_rejects_unsafe_or_inconsistent_inputs(self):
+        for changes in [dict(poll_seconds=0), dict(idle_seconds=1),
+                        dict(orchestrator="--force"), dict(agents=[]),
+                        dict(orchestrator="t9"), dict(label="bad"),
+                        dict(run_id=""), dict(max_reminders=True),
+                        dict(poll_seconds=float("nan")), dict(unexpected=1),
+                        dict(completion=str(self.plan))]:
+            with self.subTest(changes=changes):
+                self.config_path.write_text(json.dumps({**self.raw, **changes}))
+                with self.assertRaises(ValueError):
+                    w.Config.load(self.config_path)
+
+    def test_atomic_json_and_single_instance_lock(self):
+        w.atomic_json(self.config.state, {"a": 1})
+        self.assertEqual(json.loads(self.config.state.read_text()), {"a": 1})
+        with w.instance_lock(self.config.state):
+            with self.assertRaises(RuntimeError):
+                with w.instance_lock(self.config.state):
+                    pass
+        with w.instance_lock(self.config.state):
+            pass
+
+    def test_state_recovery_is_bound_to_config(self):
+        state = w.load_state(self.config)
+        state["pending"] = True
+        w.atomic_json(self.config.state, state)
+        self.assertTrue(w.load_state(self.config)["pending"])
+        self.raw["orchestrator"] = "t2"
+        self.config_path.write_text(json.dumps(self.raw))
+        with self.assertRaises(ValueError):
+            w.load_state(w.Config.load(self.config_path))
+
+    def test_reminder_is_one_message_and_conditional_send(self):
+        client = w.HC(self.config)
+        with patch.object(client, "call", side_effect=[
+                {"state": "live", "status": {"state": "idle"}}, {"turn": 1}]) as call:
+            client.send("reconcile")
+            self.assertEqual(call.call_args.args[0],
+                             ["send", "--json", "--if", "idle", "t1", "reconcile"])
+
+    def test_failed_or_ambiguous_delivery_remains_pending_across_restart(self):
+        engine = w.Engine(self.config)
+        snapshot = {"t1": "idle", "t2": "idle"}
+        engine.step(snapshot, 0, lambda _: None)
+        for now in range(10, 60, 10):
+            engine.step(snapshot, now, lambda _: None)
+        def uncertain(_):
+            raise TimeoutError("uncertain delivery")
+        with self.assertRaises(TimeoutError):
+            engine.step(snapshot, 60, uncertain)
+        restarted = w.Engine(self.config)
+        self.assertTrue(restarted.state["pending"])
+        for now in range(100, 300, 10):
+            restarted.step(snapshot, now, lambda _: self.fail("duplicate send"))
+
+    def test_only_orchestrator_activity_rearms_and_reminders_are_bounded(self):
+        self.raw.update(idle_seconds=20, cooldown_seconds=20, max_reminders=1)
+        self.config_path.write_text(json.dumps(self.raw))
+        engine = w.Engine(w.Config.load(self.config_path))
+        sends = []
+        idle = {"t1": "idle", "t2": "idle"}
+        for now in [0, 10, 20, 30, 40]:
+            engine.step(idle, now, lambda m: (sends.append(m), {"turn": 1})[1])
+        self.assertEqual(len(sends), 1)
+        engine.step({"t1": "working", "t2": "idle"}, 50, sends.append)
+        for now in [60, 70, 80]:
+            engine.step(idle, now, sends.append)
+        self.assertEqual(len(sends), 1)
+
+    def test_completion_requires_idle_and_signal(self):
+        engine = w.Engine(self.config)
+        w.write_completion(self.config, "checks passed")
+        self.assertNotEqual(engine.step({"t1": "working"}, 0, lambda _: None), "complete")
+        idle = {"t1": "idle", "t2": "idle"}
+        self.assertEqual(engine.step(idle, 10, lambda _: None), "complete")
+
+    def test_snapshot_excludes_watchdog_tracks_label_members_and_required_agents(self):
+        client = w.HC(self.config)
+        entries = [{"address": "t1", "state": "live", "status": {"state": "idle"}},
+                   {"address": "t3", "state": "live", "status": {"state": "working"}},
+                   {"address": "t9", "state": "live", "status": {"state": "working"}}]
+        with patch.object(client, "call", side_effect=[{"core": {"id": "test-core"}}, {"terminals": entries}]):
+            self.assertEqual(client.snapshot("t9"),
+                             {"t1": "idle", "t2": "missing", "t3": "working"})
+
+    def test_membership_change_even_when_new_member_is_idle(self):
+        gate = w.IdleGate(20, 10)
+        gate.observe({"t1": "idle"}, 0)
+        gate.observe({"t1": "idle"}, 10)
+        self.assertFalse(gate.observe({"t1": "idle", "t3": "idle"}, 20))
+
+    def test_core_identity_mismatch_is_not_idle(self):
+        client = w.HC(self.config)
+        with patch.object(client, "call", return_value={"core": {"id": "other"}}):
+            with self.assertRaises(RuntimeError):
+                client.snapshot("t9")
+
+    def test_turn_change_detects_work_between_idle_observations(self):
+        client = w.HC(self.config)
+        first = {"address": "t1", "state": "live", "status": {"state": "idle"}, "turn": 1}
+        later = {**first, "turn": 2}
+        with patch.object(client, "call", side_effect=[
+            {"core": {"id": "test-core"}}, {"terminals": [first]},
+            {"core": {"id": "test-core"}}, {"terminals": [later]}]):
+            self.assertEqual(client.snapshot("t9")["t1"], "idle")
+            self.assertEqual(client.snapshot("t9")["t1"], "changed")
+
+    def test_unreadable_or_malformed_plan_not_complete(self):
+        w.write_completion(self.config, "checks passed")
+        self.plan.write_bytes(b"\xff")
+        self.assertFalse(w.completion_valid(self.config))
+        self.plan.unlink()
+        self.assertFalse(w.completion_valid(self.config))
+
+    def test_delivery_pending_not_rearmed_by_worker_activity(self):
+        engine = w.Engine(self.config)
+        engine.state["pending"] = True
+        engine.step({"t1": "idle", "t2": "working"}, 0, lambda _: self.fail())
+        self.assertTrue(engine.state["pending"])
+
+    def test_corrupt_state_is_fatal_not_a_fresh_start(self):
+        self.config.state.write_text("{")
+        with self.assertRaises(ValueError):
+            w.load_state(self.config)
+
+    def test_runtime_binding_change_rejects_state(self):
+        w.atomic_json(self.config.state, w.load_state(self.config))
+        with patch.dict(w.os.environ, {"HC_SESSION": "different-session"}):
+            with self.assertRaises(ValueError):
+                w.load_state(self.config)
+
+    def test_hc_call_timeout_bad_json_and_nonzero_are_not_success(self):
+        client = w.HC(self.config)
+        for stdout, code in [("not json", 0), ("{}", 9)]:
+            result = w.subprocess.CompletedProcess([], code, stdout, "failed")
+            with patch.object(w.subprocess, "run", return_value=result):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    client.call(["ls"])
+        with patch.object(w.subprocess, "run", side_effect=w.subprocess.TimeoutExpired("hc", 1)):
+            with self.assertRaises(w.subprocess.TimeoutExpired):
+                client.call(["send"])
+
+    def test_completion_accepts_done_like_idle(self):
+        w.write_completion(self.config, "checks passed")
+        engine = w.Engine(self.config)
+        self.assertEqual(engine.step({"t1": "done", "t2": "idle"}, 0, lambda _: self.fail()), "complete")
+
+
+    def test_blank_pending_task_prevents_success(self):
+        self.plan.write_text("- [x] Verified\n- [ ]\n")
+        with self.assertRaises(ValueError):
+            w.write_completion(self.config, "checks passed")
+
+    def test_restart_resets_stale_complete_outcome(self):
+        state = w.load_state(self.config)
+        state["outcome"] = "complete"
+        w.atomic_json(self.config.state, state)
+        self.assertEqual(w.Engine(self.config).state["outcome"], "monitoring")
+
+    def test_runtime_expiration_does_not_complete_job(self):
+        cfg = w.dataclasses.replace(self.config, max_runtime_seconds=1)
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t1b", "HERDR_ENV": ""}), \
+                patch.object(w.signal, "signal"), \
+                patch.object(w.time, "monotonic", side_effect=[0, 2]):
+            self.assertEqual(w.run(cfg), 2)
+        self.assertEqual(json.loads(cfg.state.read_text())["outcome"], "expired")
+
+    def test_shutdown_marks_stopped_not_complete(self):
+        stop = w.threading.Event()
+        def stopping_wait(_):
+            stop.set()
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9", "HERDR_ENV": ""}), \
+                patch.object(w.signal, "signal"), \
+                patch.object(w.threading, "Event", return_value=stop), \
+                patch.object(stop, "wait", side_effect=stopping_wait), \
+                patch.object(w.HC, "snapshot", return_value={"t1": "working", "t2": "idle"}):
+            self.assertEqual(w.run(self.config), 130)
+        self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "stopped")
+
+    def test_cooldown_and_rearming_allow_second_reminder(self):
+        cfg = w.dataclasses.replace(self.config, idle_seconds=20, cooldown_seconds=100)
+        engine = w.Engine(cfg)
+        idle = {"t1": "idle", "t2": "idle"}
+        sent = []
+        def send(message):
+            sent.append(message)
+            return {"turn": len(sent)}
+        for now in [0, 10, 20]:
+            engine.step(idle, now, send)
+        engine.step({"t1": "working", "t2": "idle"}, 30, send)
+        for now in range(40, 120, 10):
+            engine.step(idle, now, send)
+        self.assertEqual(len(sent), 1)
+        engine.step(idle, 120, send)
+        self.assertEqual(len(sent), 2)
+
+    def test_duplicate_terminal_records_rejected(self):
+        row = {"address": "t1", "state": "live", "status": "idle"}
+        client = w.HC(self.config)
+        with patch.object(client, "call", side_effect=[
+                {"core": {"id": "test-core"}}, {"terminals": [row, row]}]):
+            with self.assertRaises(ValueError):
+                client.snapshot("t9")
+
+
+    def test_mixed_done_idle_reaches_reminder_threshold(self):
+        engine = w.Engine(self.config)
+        sent = []
+        def send(message):
+            sent.append(message)
+            return {"turn": 1}
+        for now in range(0, 61, 10):
+            engine.step({"t1": "done", "t2": "idle"}, now, send)
+        self.assertEqual(len(sent), 1)
+
+    def test_done_send_rechecks_target_without_force(self):
+        client = w.HC(self.config)
+        with patch.object(client, "call", side_effect=[
+                {"state": "live", "status": {"state": "done"}}, {"turn": 1}]) as call:
+            client.send("reconcile")
+            self.assertEqual(call.call_args.args[0], ["send", "--json", "t1", "reconcile"])
+        for state in ["working", "blocked", "error", None]:
+            with patch.object(client, "call", return_value={"state": "live", "status": state}) as call:
+                with self.assertRaises(RuntimeError):
+                    client.send("reconcile")
+                self.assertEqual(call.call_count, 1)
+
+    def test_blocked_orchestrator_stops_even_with_valid_completion_signal(self):
+        w.write_completion(self.config, "checks passed")
+        engine = w.Engine(self.config)
+        self.assertEqual(engine.step({"t1": "blocked", "t2": "done"}, 0,
+                                     lambda _: self.fail("must not send")), "blocked")
+        self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "blocked")
+
+    def test_run_exits_on_blocked_without_waiting_or_sending(self):
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9", "HERDR_ENV": ""}), \
+                patch.object(w.signal, "signal"), \
+                patch.object(w.HC, "snapshot", return_value={"t1": "blocked", "t2": "done"}) as snapshot, \
+                patch.object(w.HC, "send") as send, \
+                patch.object(w.threading.Event, "wait") as wait:
+            self.assertEqual(w.run(self.config), 2)
+        self.assertEqual(snapshot.call_count, 1)
+        send.assert_not_called()
+        wait.assert_not_called()
+        self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "blocked")
+
+
+    def test_blocked_worker_keeps_monitoring_and_resets_idle_timer(self):
+        engine = w.Engine(self.config)
+        idle = {"t1": "done", "t2": "idle"}
+        for now in [0, 10, 20]:
+            engine.step(idle, now, lambda _: self.fail())
+        for now in [30, 40, 50, 60, 70]:
+            self.assertEqual(engine.step({"t1": "done", "t2": "blocked"}, now,
+                                         lambda _: self.fail()), "monitoring")
+        self.assertFalse(engine.state["pending"])
+        self.assertEqual(engine.state["outcome"], "monitoring")
+        self.assertEqual(engine.step(idle, 80, lambda _: self.fail()), "monitoring")
+
+
+
+if __name__ == "__main__":
+    unittest.main()

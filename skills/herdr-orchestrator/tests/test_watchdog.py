@@ -15,6 +15,11 @@ if SPEC.origin and Path(SPEC.origin).exists():
     SPEC.loader.exec_module(w)
 
 
+def terminal(address, cwd, status="idle"):
+    return {"address": address, "state": "live", "status": {"state": status},
+            "foreground": {"cwd": None if cwd is None else str(cwd)}}
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.gate = w.IdleGate(60, 10)
@@ -59,32 +64,32 @@ class FileTests(unittest.TestCase):
         self.config = w.Config.load(self.config_path)
 
     def test_complete_round_trip_and_plan_changes(self):
-        w.write_completion(self.config, "Unit and integration checks passed")
-        self.assertTrue(w.completion_valid(self.config))
+        w.write_decision(self.config, "complete", "Unit and integration checks passed")
+        self.assertEqual(w.read_decision(self.config), "complete")
         self.plan.write_text(self.plan.read_text() + "- [ ] Follow-up\n")
-        self.assertFalse(w.completion_valid(self.config))
+        self.assertIsNone(w.read_decision(self.config))
 
     def test_missing_stale_partial_and_invalid_signals(self):
-        self.assertFalse(w.completion_valid(self.config))
+        self.assertIsNone(w.read_decision(self.config))
         for data in ["{", "[]", "null", '{}', '{"run_id":"old"}']:
             self.config.completion.write_text(data)
-            self.assertFalse(w.completion_valid(self.config))
+            self.assertIsNone(w.read_decision(self.config))
 
     def test_empty_evidence_not_success(self):
         with self.assertRaises(ValueError):
-            w.write_completion(self.config, " ")
+            w.write_decision(self.config, "complete", " ")
 
     def test_no_tasks_pending_tasks_and_fenced_fake_tasks(self):
         for content in ["# No checklist", "- [ ] Pending", "```md\n- [x] Example\n```"]:
             self.plan.write_text(content)
             with self.assertRaises(ValueError):
-                w.write_completion(self.config, "done")
+                w.write_decision(self.config, "complete", "done")
 
     def test_new_run_rejects_old_signal(self):
-        w.write_completion(self.config, "checks passed")
+        w.write_decision(self.config, "complete", "checks passed")
         self.raw["run_id"] = "run-2"
         self.config_path.write_text(json.dumps(self.raw))
-        self.assertFalse(w.completion_valid(w.Config.load(self.config_path)))
+        self.assertIsNone(w.read_decision(w.Config.load(self.config_path)))
 
     def test_config_rejects_unsafe_or_inconsistent_inputs(self):
         for changes in [dict(poll_seconds=0), dict(idle_seconds=1),
@@ -92,7 +97,8 @@ class FileTests(unittest.TestCase):
                         dict(orchestrator="t9"), dict(label="bad"),
                         dict(run_id=""), dict(max_reminders=True),
                         dict(poll_seconds=float("nan")), dict(unexpected=1),
-                        dict(completion=str(self.plan))]:
+                        dict(completion=str(self.plan)), dict(cwd_prefix="relative"),
+                        dict(cwd_prefix=1)]:
             with self.subTest(changes=changes):
                 self.config_path.write_text(json.dumps({**self.raw, **changes}))
                 with self.assertRaises(ValueError):
@@ -120,11 +126,50 @@ class FileTests(unittest.TestCase):
 
     def test_reminder_is_one_message_and_conditional_send(self):
         client = w.HC(self.config)
-        with patch.object(client, "call", side_effect=[
-                {"state": "live", "status": {"state": "idle"}}, {"turn": 1}]) as call:
+        sender = {**terminal("t9", self.root), "cwd": "/launch/one"}
+        target = {**terminal("t1", self.root), "cwd": "/launch/two"}
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                patch.object(client, "call", side_effect=[
+                    {"core": {"id": "test-core"}}, sender, target, {"turn": 1}]) as call:
             client.send("reconcile")
-            self.assertEqual(call.call_args.args[0],
-                             ["send", "--json", "--if", "idle", "t1", "reconcile"])
+        self.assertEqual([c.args[0] for c in call.call_args_list], [
+            ["server", "status", "--json"], ["get", "--json", "t9"],
+            ["get", "--json", "t1"], ["send", "--json", "--if", "idle", "t1", "reconcile"],
+        ])
+
+    def test_reminder_refuses_unknown_or_different_current_directory(self):
+        client = w.HC(self.config)
+        for sender_cwd, target_cwd in [(self.root, self.root / "nested"),
+                                       (self.root, None), (None, self.root)]:
+            with self.subTest(sender_cwd=sender_cwd, target_cwd=target_cwd):
+                sender = {**terminal("t9", sender_cwd), "cwd": str(self.root)}
+                target = {**terminal("t1", target_cwd), "cwd": str(self.root)}
+                with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                        patch.object(client, "call", side_effect=[
+                            {"core": {"id": "test-core"}}, sender, target]) as call:
+                    with self.assertRaisesRegex(RuntimeError, "directory"):
+                        client.send("reconcile")
+                self.assertNotIn("send", [c.args[0][0] for c in call.call_args_list])
+
+    def test_reminder_prefix_uses_directory_components_for_both_endpoints(self):
+        prefix = self.root / "project"
+        sibling = self.root / "project-other"
+        self.config_path.write_text(json.dumps({**self.raw, "cwd_prefix": str(prefix)}))
+        client = w.HC(w.Config.load(self.config_path))
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                patch.object(client, "call", side_effect=[
+                    {"core": {"id": "test-core"}}, terminal("t9", prefix),
+                    terminal("t1", prefix / "nested"), {"turn": 1}]):
+            self.assertEqual(client.send("reconcile"), {"turn": 1})
+        for sender_cwd, target_cwd in [(prefix, sibling), (sibling, prefix)]:
+            with self.subTest(sender_cwd=sender_cwd, target_cwd=target_cwd), \
+                    patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                    patch.object(client, "call", side_effect=[
+                        {"core": {"id": "test-core"}}, terminal("t9", sender_cwd),
+                        terminal("t1", target_cwd)]) as call:
+                with self.assertRaisesRegex(RuntimeError, "directory scope"):
+                    client.send("reconcile")
+                self.assertEqual(call.call_count, 3)
 
     def test_failed_or_ambiguous_delivery_remains_pending_across_restart(self):
         engine = w.Engine(self.config)
@@ -155,12 +200,10 @@ class FileTests(unittest.TestCase):
             engine.step(idle, now, sends.append)
         self.assertEqual(len(sends), 1)
 
-    def test_completion_requires_idle_and_signal(self):
+    def test_completion_decision_stops_watchdog_while_orchestrator_is_working(self):
         engine = w.Engine(self.config)
-        w.write_completion(self.config, "checks passed")
-        self.assertNotEqual(engine.step({"t1": "working"}, 0, lambda _: None), "complete")
-        idle = {"t1": "idle", "t2": "idle"}
-        self.assertEqual(engine.step(idle, 10, lambda _: None), "complete")
+        w.write_decision(self.config, "complete", "checks passed")
+        self.assertEqual(engine.step({"t1": "working"}, 0, lambda _: self.fail()), "complete")
 
     def test_snapshot_excludes_watchdog_tracks_label_members_and_required_agents(self):
         client = w.HC(self.config)
@@ -194,11 +237,11 @@ class FileTests(unittest.TestCase):
             self.assertEqual(client.snapshot("t9")["t1"], "changed")
 
     def test_unreadable_or_malformed_plan_not_complete(self):
-        w.write_completion(self.config, "checks passed")
+        w.write_decision(self.config, "complete", "checks passed")
         self.plan.write_bytes(b"\xff")
-        self.assertFalse(w.completion_valid(self.config))
+        self.assertIsNone(w.read_decision(self.config))
         self.plan.unlink()
-        self.assertFalse(w.completion_valid(self.config))
+        self.assertIsNone(w.read_decision(self.config))
 
     def test_delivery_pending_not_rearmed_by_worker_activity(self):
         engine = w.Engine(self.config)
@@ -211,7 +254,7 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.load_state(self.config)
 
-    def test_runtime_binding_change_rejects_state(self):
+    def test_hc_session_change_rejects_state(self):
         w.atomic_json(self.config.state, w.load_state(self.config))
         with patch.dict(w.os.environ, {"HC_SESSION": "different-session"}):
             with self.assertRaises(ValueError):
@@ -229,7 +272,7 @@ class FileTests(unittest.TestCase):
                 client.call(["send"])
 
     def test_completion_accepts_done_like_idle(self):
-        w.write_completion(self.config, "checks passed")
+        w.write_decision(self.config, "complete", "checks passed")
         engine = w.Engine(self.config)
         self.assertEqual(engine.step({"t1": "done", "t2": "idle"}, 0, lambda _: self.fail()), "complete")
 
@@ -237,7 +280,7 @@ class FileTests(unittest.TestCase):
     def test_blank_pending_task_prevents_success(self):
         self.plan.write_text("- [x] Verified\n- [ ]\n")
         with self.assertRaises(ValueError):
-            w.write_completion(self.config, "checks passed")
+            w.write_decision(self.config, "complete", "checks passed")
 
     def test_restart_resets_stale_complete_outcome(self):
         state = w.load_state(self.config)
@@ -247,7 +290,7 @@ class FileTests(unittest.TestCase):
 
     def test_runtime_expiration_does_not_complete_job(self):
         cfg = w.dataclasses.replace(self.config, max_runtime_seconds=1)
-        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t1b", "HERDR_ENV": ""}), \
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t1b"}), \
                 patch.object(w.signal, "signal"), \
                 patch.object(w.time, "monotonic", side_effect=[0, 2]):
             self.assertEqual(w.run(cfg), 2)
@@ -257,7 +300,7 @@ class FileTests(unittest.TestCase):
         stop = w.threading.Event()
         def stopping_wait(_):
             stop.set()
-        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9", "HERDR_ENV": ""}), \
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
                 patch.object(w.signal, "signal"), \
                 patch.object(w.threading, "Event", return_value=stop), \
                 patch.object(stop, "wait", side_effect=stopping_wait), \
@@ -303,31 +346,43 @@ class FileTests(unittest.TestCase):
 
     def test_done_send_rechecks_target_without_force(self):
         client = w.HC(self.config)
-        with patch.object(client, "call", side_effect=[
-                {"state": "live", "status": {"state": "done"}}, {"turn": 1}]) as call:
-            client.send("reconcile")
-            self.assertEqual(call.call_args.args[0], ["send", "--json", "t1", "reconcile"])
-        for state in ["working", "blocked", "error", None]:
-            with patch.object(client, "call", return_value={"state": "live", "status": state}) as call:
-                with self.assertRaises(RuntimeError):
-                    client.send("reconcile")
-                self.assertEqual(call.call_count, 1)
+        preflight = [{"core": {"id": "test-core"}}, terminal("t9", self.root)]
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}):
+            with patch.object(client, "call", side_effect=[
+                    *preflight, terminal("t1", self.root, "done"), {"turn": 1}]) as call:
+                client.send("reconcile")
+                self.assertEqual(call.call_args.args[0], ["send", "--json", "t1", "reconcile"])
+            for state in ["working", "blocked", "error", None]:
+                with patch.object(client, "call", side_effect=[
+                        *preflight, terminal("t1", self.root, state)]) as call:
+                    with self.assertRaisesRegex(RuntimeError, "no longer idle/done"):
+                        client.send("reconcile")
+                    self.assertEqual(call.call_count, 3)
 
-    def test_blocked_orchestrator_stops_even_with_valid_completion_signal(self):
-        w.write_completion(self.config, "checks passed")
+    def test_orchestrator_status_alone_does_not_decide_a_job(self):
         engine = w.Engine(self.config)
-        self.assertEqual(engine.step({"t1": "blocked", "t2": "done"}, 0,
+        for now in range(0, 81, 10):
+            self.assertEqual(engine.step({"t1": "blocked", "t2": "done"}, now,
+                                         lambda _: self.fail("must not send")), "monitoring")
+        self.assertEqual(engine.state["outcome"], "monitoring")
+
+    def test_explicit_block_decision_accepts_unchecked_plan(self):
+        self.plan.write_text("- [ ] Pending human decision\n")
+        engine = w.Engine(self.config)
+        w.write_decision(self.config, "blocked", "User must choose a migration strategy")
+        self.assertEqual(engine.step({"t1": "working", "t2": "done"}, 0,
                                      lambda _: self.fail("must not send")), "blocked")
         self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "blocked")
 
-    def test_run_exits_on_blocked_without_waiting_or_sending(self):
-        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9", "HERDR_ENV": ""}), \
+    def test_run_exits_on_block_decision_without_polling_agents(self):
+        w.write_decision(self.config, "blocked", "User must approve access")
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
                 patch.object(w.signal, "signal"), \
-                patch.object(w.HC, "snapshot", return_value={"t1": "blocked", "t2": "done"}) as snapshot, \
+                patch.object(w.HC, "snapshot") as snapshot, \
                 patch.object(w.HC, "send") as send, \
                 patch.object(w.threading.Event, "wait") as wait:
             self.assertEqual(w.run(self.config), 2)
-        self.assertEqual(snapshot.call_count, 1)
+        snapshot.assert_not_called()
         send.assert_not_called()
         wait.assert_not_called()
         self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "blocked")

@@ -56,6 +56,7 @@ class Config:
     command_timeout: float = 75
     max_reminders: int = 3
     max_runtime_seconds: float = 86400
+    cwd_prefix: Path | None = None
 
     @classmethod
     def load(cls, path):
@@ -90,6 +91,10 @@ class Config:
             paths.append(raw[key])
         if len(set(paths + [Path(path).resolve()])) != 4:
             raise ValueError("Config, plan, completion, state must be distinct files")
+        if (prefix := raw.get("cwd_prefix")) is not None:
+            if not isinstance(prefix, str) or not Path(prefix).is_absolute():
+                raise ValueError("cwd_prefix must be an absolute directory path")
+            raw["cwd_prefix"] = Path(prefix).resolve()
         cfg = cls(**raw)
         for key in ["poll_seconds", "idle_seconds", "cooldown_seconds",
                     "command_timeout", "max_runtime_seconds"]:
@@ -106,6 +111,8 @@ class Config:
 
     def fingerprint(self):
         raw = dataclasses.asdict(self)
+        if self.cwd_prefix is None:
+            del raw["cwd_prefix"]  # Preserve state for configs that predate this option.
         return hashlib.sha256(json.dumps(raw, default=str, sort_keys=True).encode()).hexdigest()
 
 
@@ -132,23 +139,28 @@ def checked_plan(path):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_completion(cfg, evidence):
+def write_decision(cfg, outcome, evidence):
     if not isinstance(evidence, str) or not evidence.strip():
-        raise ValueError("Nonempty verification evidence is required")
-    atomic_json(cfg.completion, {"run_id": cfg.run_id, "status": "complete",
-                               "plan_sha256": checked_plan(cfg.plan),
-                               "evidence": evidence.strip()})
+        raise ValueError("Nonempty decision evidence is required")
+    decision = {"run_id": cfg.run_id, "status": outcome, "evidence": evidence.strip()}
+    if outcome == "complete":
+        decision["plan_sha256"] = checked_plan(cfg.plan)
+    atomic_json(cfg.completion, decision)
 
 
-def completion_valid(cfg):
+def read_decision(cfg):
     try:
         data = json.loads(cfg.completion.read_text())
-        return (isinstance(data, dict) and data.get("run_id") == cfg.run_id
-                and data.get("status") == "complete"
-                and isinstance(data.get("evidence"), str) and bool(data["evidence"].strip())
-                and data.get("plan_sha256") == checked_plan(cfg.plan))
+        if (not isinstance(data, dict) or data.get("run_id") != cfg.run_id
+                or not isinstance(data.get("evidence"), str) or not data["evidence"].strip()):
+            return None
+        if data.get("status") == "blocked":
+            return "blocked"
+        if data.get("status") == "complete" and data.get("plan_sha256") == checked_plan(cfg.plan):
+            return "complete"
     except (OSError, ValueError, UnicodeError):
-        return False
+        return None
+    return None
 
 
 @contextlib.contextmanager
@@ -176,7 +188,7 @@ def load_state(cfg):
         return initial
     data = json.loads(cfg.state.read_text())
     if not isinstance(data, dict) or any(data.get(k) != initial[k] for k in ["version", "config", "binding"]):
-        raise ValueError("State belongs to a different config or runtime; use a new state file")
+        raise ValueError("State belongs to a different config or hc session; use a new state file")
     if (type(data.get("pending")) is not bool or type(data.get("reminders")) is not int
             or data["reminders"] < 0 or not isinstance(data.get("last_sent_wall"), (int, float))
             or not math.isfinite(data["last_sent_wall"])):
@@ -217,11 +229,14 @@ class HC:
             raise RuntimeError(f"hc {args[0]} failed ({result.returncode}): {result.stderr.strip()[:1000]}")
         return json.loads(result.stdout)
 
-    def snapshot(self, self_id):
+    def verify_core(self):
         server = self.call(["server", "status", "--json"])
         if (not isinstance(server, dict) or not isinstance(server.get("core"), dict)
                 or server["core"].get("id") != self.cfg.core_id):
             raise RuntimeError("hc core identity changed or is unavailable")
+
+    def snapshot(self, self_id):
+        self.verify_core()
         data = self.call(["ls", "--json", "--all", "--label", self.cfg.label])
         if not isinstance(data, dict) or not isinstance(data.get("terminals"), list):
             raise ValueError("Unsupported hc ls JSON")
@@ -244,15 +259,39 @@ class HC:
             snapshot.setdefault(ident, "missing")
         return snapshot
 
+    @staticmethod
+    def live_directory(terminal, expected_id):
+        if (not isinstance(terminal, dict) or terminal.get("address") != expected_id
+                or terminal.get("state") != "live"):
+            raise RuntimeError(f"Unable to verify live hc terminal {expected_id}")
+        foreground = terminal.get("foreground")
+        cwd = foreground.get("cwd") if isinstance(foreground, dict) else None
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            raise RuntimeError(f"Current working directory unavailable for {expected_id}")
+        return Path(cwd).resolve()
+
     def send(self, message):
-        target = self.call(["get", "--json", self.cfg.orchestrator])
-        status = target.get("status") if isinstance(target, dict) else None
+        self.verify_core()
+        self_id = os.environ.get("HC_TERMINAL_ID", "")
+        if not re.fullmatch(r"t[0-9a-z]+", self_id):
+            raise RuntimeError("Unable to verify local watchdog terminal ID")
+        sender = self.call(["get", "--json", self_id])
+        sender_cwd = self.live_directory(sender, self_id)
+        recipient = self.cfg.orchestrator
+        target = self.call(["get", "--json", recipient])
+        target_cwd = self.live_directory(target, recipient)
+        prefix = self.cfg.cwd_prefix
+        local = (sender_cwd == target_cwd if prefix is None else
+                 sender_cwd.is_relative_to(prefix) and target_cwd.is_relative_to(prefix))
+        if not local:
+            raise RuntimeError(f"Orchestrator {recipient} is outside the watchdog's directory scope")
+        status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status
-        if not isinstance(target, dict) or target.get("state") != "live" or word not in QUIET_STATES:
+        if word not in QUIET_STATES:
             raise RuntimeError("Orchestrator is no longer idle/done; reminder remains pending")
         # hc supports --if idle, but not --if done. Never force delivery.
         condition = ["--if", "idle"] if word == "idle" else []
-        return self.call(["send", "--json", *condition, self.cfg.orchestrator, message])
+        return self.call(["send", "--json", *condition, recipient, message])
 
 
 class Engine:
@@ -267,14 +306,17 @@ class Engine:
     def save(self):
         atomic_json(self.cfg.state, self.state)
 
-    def step(self, snapshot, now, send):
-        if snapshot.get(self.cfg.orchestrator) == "blocked":
-            self.gate.reset()
-            self.state["outcome"] = "blocked"
+    def finish_if_decided(self):
+        outcome = read_decision(self.cfg)
+        if outcome:
+            self.state["outcome"] = outcome
             self.save()
-            emit("blocked", orchestrator=self.cfg.orchestrator,
-                 reason="orchestrator answer required; monitoring stopped")
-            return "blocked"
+            emit(outcome, run_id=self.cfg.run_id)
+        return outcome
+
+    def step(self, snapshot, now, send):
+        if outcome := self.finish_if_decided():
+            return outcome
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
@@ -282,12 +324,6 @@ class Engine:
             self.state["pending"] = False
             self.save()
             emit("orchestrator_resumed")
-        all_idle = bool(snapshot) and all(s in QUIET_STATES for s in snapshot.values())
-        if all_idle and completion_valid(self.cfg):
-            self.state["outcome"] = "complete"
-            self.save()
-            emit("complete", run_id=self.cfg.run_id)
-            return "complete"
         ready = self.gate.observe(snapshot, now)
         if (not ready or self.state["pending"] or now < self.cooldown_until
                 or self.state["reminders"] >= self.cfg.max_reminders):
@@ -296,10 +332,10 @@ class Engine:
         message = (f"Type: WATCHDOG_RECONCILE\nSubject: Reconcile idle job\n"
                    f"Job/item: {self.cfg.run_id}\nMessage ID: {self.cfg.run_id}.watchdog.{number}\n"
                    f"From: watchdog-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', 'watchdog')} | watchdog\n"
-                   f"To: {self.cfg.orchestrator} | hc local {self.cfg.orchestrator} | orchestrator\n\n"
-                   f"Reconcile the checklist at {self.cfg.plan} and outstanding worker reports. "
-                   "Continue eligible pending work or report blockers. If all required work is verified, "
-                   f"write the completion signal for this run at {self.cfg.completion} using the watchdog complete command.")
+                   f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n"
+                   f"Reconcile the checklist at {self.cfg.plan} with worker reports already received. "
+                   "Continue eligible work. If the job is complete or requires human intervention, "
+                   "stop the watchdog with its complete or block command.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         self.state.update(pending=True, reminders=number, last_sent_wall=time.time(), outcome="monitoring")
         self.save()
@@ -319,8 +355,6 @@ def run(cfg):
         raise ValueError("Launch watchdog inside local hc run --bg")
     if self_id in cfg.agents:
         raise ValueError("Watchdog cannot be a monitored agent or orchestrator")
-    if os.environ.get("HERDR_ENV") == "1":
-        raise ValueError("Conflicting legacy runtime marker")
     stop = threading.Event()
     def request_stop(signum, _frame):
         emit("stop_requested", signal=signum)
@@ -334,6 +368,8 @@ def run(cfg):
         last_snapshot = None
         emit("started", run_id=cfg.run_id, watchdog=self_id)
         while not stop.is_set():
+            if outcome := engine.finish_if_decided():
+                return 0 if outcome == "complete" else 2
             if time.monotonic() - started >= cfg.max_runtime_seconds:
                 engine.state["outcome"] = "expired"
                 engine.save()
@@ -361,17 +397,25 @@ def run(cfg):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["run", "complete"])
+    parser.add_argument("command", choices=["run", "complete", "block", "clear-block"])
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--evidence", help="Verified completion evidence, required by complete")
+    parser.add_argument("--evidence", help="Verification evidence for complete or human blocker for block")
     args = parser.parse_args()
     try:
         cfg = Config.load(args.config)
-        if args.command == "complete":
-            write_completion(cfg, args.evidence)
-            emit("completion_written", run_id=cfg.run_id)
+        if args.command == "clear-block":
+            with instance_lock(cfg.state):
+                if read_decision(cfg) != "blocked":
+                    raise ValueError("No blocked decision for this run")
+                cfg.completion.unlink()
+            emit("block_cleared", run_id=cfg.run_id)
             return 0
-        return run(cfg)
+        if args.command == "run":
+            return run(cfg)
+        outcome = "complete" if args.command == "complete" else "blocked"
+        write_decision(cfg, outcome, args.evidence)
+        emit("decision_written", run_id=cfg.run_id, status=outcome)
+        return 0
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
         emit("fatal", detail=str(exc))
         return 2

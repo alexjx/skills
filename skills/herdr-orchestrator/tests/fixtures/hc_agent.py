@@ -10,12 +10,19 @@ import tty
 p = argparse.ArgumentParser()
 p.add_argument("control", type=Path)
 p.add_argument("received", type=Path)
+p.add_argument("--cwd-file", type=Path)
 a = p.parse_args()
 tty.setraw(sys.stdin.fileno())
 previous = None
 buffer = b""
 working_until = 0
+current_cwd = None
 while True:
+    if a.cwd_file:
+        requested_cwd = a.cwd_file.read_text().strip()
+        if requested_cwd != current_cwd:
+            os.chdir(requested_cwd)
+            current_cwd = requested_cwd
     state = "working" if time.monotonic() < working_until else a.control.read_text().strip()
     if state != previous:
         # OSC 7501 uses colon-delimited key=value fields, not JSON.

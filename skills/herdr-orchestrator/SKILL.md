@@ -1,6 +1,6 @@
 ---
 name: herdr-orchestrator
-description: Set up or resume multi-agent jobs in Herdr by confirming agent responsibilities, workflow, and handoff conditions with the user; coordinate execution, review, and completion.
+description: Set up or resume local multi-agent jobs with herdr-core (hc) by confirming responsibilities, workflow, and handoffs and coordinating execution, review, and completion.
 ---
 
 # Herdr orchestrator
@@ -9,9 +9,11 @@ Keep one orchestrator responsible for user interaction and for coordinating the 
 
 A **job** is the overall user goal, spanning all worker tasks, reviews, corrections, and integration. A **task** is one assignment within that job. Keep one job ID, checklist, and watchdog across its tasks; finishing a task does not finish the job.
 
-Before discovering agents or issuing control commands, select the runtime via [backend selection](references/backend-selection.md). `herdr-core` (`hc`) and legacy `herdr` (TUI) are incompatible runtimes, not command aliases. Load only the selected official skill and use it for addressing, readiness, messaging, and recovery. If its skill, CLI, session context, or messaging is unavailable, report the setup blocker before starting; never fall back to the other runtime.
+Use herdr-core (`hc`) for discovery, launch, messaging, and recovery. Read `hc --skill` and follow [local agent routing](references/local-agents.md) before acting. If `hc` or its live caller context is unavailable, report the setup blocker.
 
-**Never send messages across Herdr project windows.** Bind the job to the orchestrator's project window and its exact project prefix. Before every send or retry, verify that the recipient is in that window and has the matching prefix. Check the same binding before configuring or recovering any automated sender. If you cannot verify both, keep delivery pending and report the blocker in the current session.
+**Every agent, including the orchestrator, communicates intentions through `hc` messages.** Assignments, questions, decisions, results, and blockers arrive as messages. Agents never poll each other for them. The background watchdog script alone polls for inactivity and sends the orchestrator a message when an unfinished job needs attention.
+
+**Send only to local agents on the same `hc` core.** Before each send or retry, verify the caller's and recipient's live `foreground.cwd` with `hc get --json`. Their current directories must match, or both must be inside the same explicitly configured directory prefix. Apply this check to watchdog reminders too. If locality is unknown, keep delivery pending and report the blocker in the current session.
 
 ## Agree on the team and workflow
 
@@ -38,19 +40,19 @@ Record the confirmed agreement and checklist in the job's in-tree plan file, ref
 
 Before dispatch, start the checklist in the job plan from the confirmed scope and every task and acceptance step you can identify, as `- [ ] ...`. It is provisional until the planner returns; reconcile it with the planner's tasks and dependencies before dispatching implementation. Include review, integration, and final verification where required. Add new work and corrections as unchecked items. Mark `- [x]` only when evidence satisfies the item's criteria; dispatched, running, or blocked work stays unchecked. Reopen items invalidated by later findings. Record user-authorized scope removals separately.
 
-After every result or blocker, reconcile the checklist and choose the next eligible unchecked item. If work is running, wait for its result; if all remaining work is blocked, report the blockers and keep the job incomplete. On resume, reconcile the checklist with artifacts before dispatch. Declare done only when every required item is checked and no requested work is missing. If the file was lost, rebuild it from the conversation's confirmed agreement and the evidence.
+After every result or blocker, reconcile the checklist and choose the next eligible unchecked item. If work is running, [wait for messages](#wait-for-messages). If no eligible work can proceed without human intervention, report the blocker, leave its items unchecked, and stop the watchdog. On resume, reconcile the checklist with artifacts before dispatch. Declare done only when every required item is checked and no requested work is missing. If the file was lost, rebuild it from the conversation's confirmed agreement and the evidence.
 
 ## Run the agreed job
 
-In `hc`, one [watchdog](references/watchdog.md#orchestrator-setup) per overall job is mandatory, never opt-in. The single orchestrator MUST launch and verify it before dispatching any task, including planning. Workers never launch watchdogs. Reuse it on resume, recover failures before further dispatch, and signal verified completion. Setup failure blocks dispatch. This requirement excludes legacy `herdr`.
+The orchestrator MUST launch and verify one [watchdog](references/watchdog.md#orchestrator-setup) for the overall job before dispatching any task, including planning. Keep it running through handoffs and ordinary waits. The orchestrator MUST [stop it](references/watchdog.md#stop-on-completion-or-a-human-blocker) when the job is verified complete or cannot proceed without human intervention. On resume, reuse an active watchdog or restart a stopped one as documented. Setup failure blocks dispatch.
 
-Every agent reads this skill, its references, and the selected runtime skill before acting. Provide accessible paths at setup; never copy or paraphrase skill rules into messages. If a required skill cannot be read, report BLOCKED with the missing source.
+Every agent reads this skill, its references, and `hc --skill` before acting. Provide accessible paths at setup. If a required skill cannot be read, report BLOCKED with the missing source.
 
-Every dispatch states the assigned action, orchestrator return identity/address, selected return CLI (`hc` or `herdr`), and documented send invocation inline. These concrete delivery instructions are required task data, not copied skill rules. Workers must execute that send operation with their actual completion or blocker report and inspect the delivery result before ending the assignment. Workers send all outcomes, findings, and blockers to the orchestrator before ending an assignment. Worker messages contain evidence and conclusions only: no next action, onward route, or dispatch instruction. The orchestrator decides and dispatches the next step. A local answer or saved artifact never replaces the handoff. If sending fails, use runtime recovery or report BLOCKED; the handoff remains pending. When one agent holds both roles, transition locally, then notify the next distinct recipient.
+Every dispatch states the assigned action, orchestrator return identity/address, and `hc send` invocation inline. Workers verify locality, execute that send operation with their actual completion or blocker report, and inspect the delivery result before ending the assignment. Worker messages contain evidence and conclusions only. The orchestrator decides and dispatches the next step. If sending fails, use `hc` recovery or report BLOCKED and keep the handoff pending. When one agent holds both roles, transition locally, then notify the next distinct recipient.
 
-A worker's own identity is the Agent ID/address the orchestrator assigned; never adopt a sender's identity. Verify the live caller when the runtime supports it; otherwise trust the assigned identity. Suppress a self-message only when your assigned or verified endpoint matches the orchestrator address and the role map gives you both duties. Ambiguous identity leaves the handoff pending. See [caller verification](references/backend-selection.md#distinguish-caller-from-recipient).
+A worker verifies its assigned Agent ID/address against its live `hc` caller address. Transition locally when the verified address matches the orchestrator address and the role map gives the caller both duties. Ambiguous identity leaves the handoff pending. See [caller verification](references/local-agents.md#distinguish-caller-from-recipient).
 
-Every message identifies sender and recipient separately: Agent ID, runtime address, active role. State the recipient's task-specific responsibility, e.g. “You are the coder for parser-fix; implement the assigned code and tests.” Only orchestrator messages assign actions; worker messages report outcomes or blockers. Recipients verify the assignment against their own identity and never inherit the sender's role. If an agent holds multiple roles, name the role in use. Concrete role assignments are required context, not copied rules.
+Every message gives the sender's and recipient's Agent ID, `hc` terminal ID, and active role. State the recipient's task-specific responsibility. Only orchestrator messages assign actions. Worker messages report outcomes or blockers. Recipients verify assignments against their own identity. If an agent holds multiple roles, name the role in use.
 
 Messages carry only task-specific information the recipient needs. Omit recipient-selection rationale, internal deliberation, unrelated workflow details, and repeated context. Supply goals, constraints, inputs, evidence, and completion instructions directly or by precise reference to accessible files. Apply the [message content rule](references/job-schema.md#required-information-only) before every send.
 
@@ -61,7 +63,7 @@ Use the [shared message schema](references/job-schema.md#shared-message-header) 
 Format for readability: clear subject, plain labels, paragraphs, short headings. Bullets only for real lists, in execution order; never bullet every field or join list items with semicolons. Apply this to every message.
 
 1. Read the [workflow and message guide](references/job-schema.md), including role instructions. The orchestrator supplies each assignment's scope, criteria, context, workspace, and assigned/return IDs and addresses. Derive identities from context or assign stable IDs and record address mappings. Use the existing workspace alone; separate writable worktrees only for concurrent agents.
-2. Inspect runtime readiness. In `hc`, verify the job's watchdog is running before sending the assignment; otherwise restore it or report a setup blocker. Workers begin silently. Planning and technical design precede coding. Reviewers receive the goal, criteria, plan/design, artifacts, evidence, and orchestrator return address.
+2. Inspect `hc` readiness and verify the job's watchdog is running before sending the assignment. Restore it or report a setup blocker if it is unavailable. Workers begin silently. Planning and technical design precede coding. Reviewers receive the goal, criteria, plan/design, artifacts, evidence, and orchestrator return address.
 3. Each worker sends one completion report per assigned task/phase directly to the orchestrator, including planner, designer, coder, reviewer, and integrator outcomes. Report accomplishment, artifacts, checks, findings, and limitations with no subsequent action. The orchestrator processes every report and dispatches the next phase. Missing context, unknown routes, or inability to proceed produce BLOCKED; defer judgment until resolved.
 4. Follow only assigned routes. All exchanges go through the orchestrator. Worker-to-worker messages, worker-dispatched subagents, and self-messages are forbidden. Compare identities and addresses before sending; transition shared roles locally. Only the orchestrator assigns work; workers request extra work through it.
 5. The orchestrator handles each result, reconciles the checklist, and dispatches review, corrections, or integration. Reviewers report decisions and findings only to the orchestrator. Only the orchestrator sends actionable corrections to artifact owners. Never send receipt, readiness, progress, acknowledgement, or acceptance-only messages.
@@ -71,4 +73,10 @@ See [the example flow](references/job-schema.md#example-flow). Keep messages rea
 
 Continue execution and review while the acceptance criteria advance; impose no default round limit. Use [progress and repetition rules](references/job-schema.md#progress-and-repetition) to detect stalls or cycles, change approach, and escalate when a decision is needed.
 
-The mandatory `hc` watchdog triggers orchestrator reconciliation and never replaces worker reports or verification. Follow [watchdog completion and recovery](references/watchdog.md#launch-and-complete) when finishing, resuming, or cancelling a job.
+## Wait for messages
+
+When any agent needs an assignment, answer, or handoff, wait for the incoming message. The orchestrator can use `hc wait --children any` as a blocking wait while child tasks run. Handle messages as they arrive in input. Leave handoffs pending until the required report arrives. When there's no eligible local work, yield to the next message. Agents must never repeatedly query another agent's terminal, logs, status, or artifacts to discover progress, and never request routine updates by ping.
+
+Use reports for handoff decisions. A runtime lifecycle or delivery-failure notification can trigger targeted technical diagnosis. Perform the [identity and directory check](references/local-agents.md#verify-locality-before-delivery) for each actual dispatch or retry.
+
+When the watchdog wakes the orchestrator, reconcile the checklist with reports already received. Continue eligible work, wait for pending messages, or stop the watchdog after making a final job decision.

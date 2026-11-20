@@ -17,7 +17,7 @@ FIXTURE = Path(__file__).parent / "fixtures/hc_agent.py"
 SCRATCH = ROOT / ".agents/tasks/watchdog-poc" / uuid.uuid4().hex[:8]
 SCRATCH.mkdir(parents=True)
 env = os.environ.copy()
-for key in ["HC_TERMINAL_ID", "HC_SOCKET", "HERDR_ENV"]:
+for key in ["HC_TERMINAL_ID", "HC_SOCKET"]:
     env.pop(key, None)
 env["HC_SESSION"] = "w" + uuid.uuid4().hex[:4]
 for index, key in enumerate(["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"]):
@@ -42,8 +42,8 @@ def hc(*args, timeout=20):
     return json.loads(command(["hc", *args], timeout))
 
 
-def launch(name, argv, label=None):
-    args = ["run", "--bg", "--no-parent", "--no-notify", "--name", name]
+def launch(name, argv, label=None, cwd=SCRATCH):
+    args = ["run", "--bg", "--no-parent", "--no-notify", "--name", name, "--cwd", str(cwd)]
     if label:
         args += ["--label", label]
     result = hc(*args, *argv)
@@ -56,16 +56,20 @@ def launch(name, argv, label=None):
     return address
 
 
-def wait_state(target, wanted):
+def wait_state(target, wanted, cwd=None):
     # hc wait is the wait mechanism; get checks the observed status afterward.
     for _ in range(60):
         state = hc("get", target)
         terminal = state.get("terminal", state)
         (SCRATCH / "observed-state.json").write_text(json.dumps(state, indent=2))
         if (terminal.get("status") or {}).get("state") == wanted:
-            return
-        hc("wait", target, "--timeout", "1")
-    raise RuntimeError(f"{target} did not become {wanted}")
+            if cwd is None or (terminal.get("foreground") or {}).get("cwd") == str(cwd):
+                return
+            # Foreground metadata can refresh after status. hc wait has no cwd condition.
+            time.sleep(0.1)
+        else:
+            hc("wait", target, "--timeout", "1")
+    raise RuntimeError(f"{target} did not report status {wanted} and expected cwd {cwd}")
 
 
 def run():
@@ -74,13 +78,25 @@ def run():
     label = "watchdog-job=" + SCRATCH.name
     controls = []
     agents = []
+    other_directory = SCRATCH / "other-directory"
+    other_directory.mkdir()
+    orchestrator_cwd = SCRATCH / "orchestrator.cwd"
+    orchestrator_cwd.write_text(str(SCRATCH))
     for name in ["orchestrator", "worker"]:
         control = SCRATCH / (name + ".control")
         control.write_text("working" if name == "worker" else "done")
         controls.append(control)
-        address = launch(name, ["uv", "run", "--no-project", sys.executable, str(FIXTURE), str(control), str(SCRATCH / (name + ".received"))], label)
-        wait_state(address, "working" if name == "worker" else "done")
+        argv = [sys.executable, str(FIXTURE), str(control), str(SCRATCH / (name + ".received"))]
+        cwd = SCRATCH
+        if name == "orchestrator":
+            argv += ["--cwd-file", str(orchestrator_cwd)]
+            cwd = other_directory
+        address = launch(name, argv, label, cwd)
+        wait_state(address, "working" if name == "worker" else "done", cwd=SCRATCH)
         agents.append(address)
+    orchestrator = hc("get", agents[0])
+    assert orchestrator["cwd"] == str(other_directory), orchestrator
+    assert orchestrator["foreground"]["cwd"] == str(SCRATCH), orchestrator
     plan = SCRATCH / "plan.md"
     plan.write_text("- [ ] Implement\n- [ ] Verify\n")
     cfg_path = SCRATCH / "config.json"
@@ -117,6 +133,8 @@ def run():
     invalid = subprocess.run(["uv", "run", "--no-project", sys.executable, str(SCRIPT), "complete", "--config", str(cfg_path), "--evidence", "test"], env=env, capture_output=True)
     assert invalid.returncode == 2
     plan.write_text("- [x] Implement\n- [x] Verify\n")
+    controls[0].write_text("working")
+    wait_state(agents[0], "working")
     command(["uv", "run", "--no-project", sys.executable, str(SCRIPT), "complete", "--config", str(cfg_path),
              "--evidence", "Real hc background launch and conditional reminder delivered to synthetic orchestrator"])
     hc("wait", watcher, "--timeout", "10")
@@ -128,17 +146,46 @@ def run():
     log = command(["hc", "read", "--lines", "100", watcher])
     (SCRATCH / "watchdog.log").write_text(log)
     Path(cfg["completion"]).unlink()
+    plan.write_text("- [x] Implement\n- [ ] Verify human decision\n")
     controls[0].write_text("blocked")
     wait_state(agents[0], "blocked")
     stopped = launch("blocked-watchdog", ["uv", "run", "--no-project", sys.executable, str(SCRIPT), "run", "--config", str(cfg_path)])
+    hc("wait", stopped, "--timeout", "1")
+    assert hc("get", stopped)["state"] == "live", "Agent status must not decide job shutdown"
+    command([sys.executable, str(SCRIPT), "block", "--config", str(cfg_path),
+             "--evidence", "Human approval needed for verification"])
     hc("wait", stopped, "--timeout", "10")
     assert hc("get", stopped)["exit_code"] == 2
     assert json.loads(Path(cfg["state"]).read_text())["outcome"] == "blocked"
+    command([sys.executable, str(SCRIPT), "clear-block", "--config", str(cfg_path)])
+    assert not Path(cfg["completion"]).exists(), "Resuming a blocked job must clear its stop decision"
+    previous_delivery = received.read_bytes()
+    new_cwd = orchestrator_cwd.with_suffix(".next")
+    new_cwd.write_text(str(other_directory))
+    new_cwd.replace(orchestrator_cwd)
+    controls[0].write_text("done")
+    wait_state(agents[0], "done", cwd=other_directory)
+    outside_label = label + "-outside"
+    for address in agents:
+        hc("label", address, outside_label)
+    outside_config = SCRATCH / "outside-config.json"
+    outside_config.write_text(json.dumps({**cfg, "run_id": cfg["run_id"] + "-outside",
+                                          "label": outside_label,
+                                          "state": str(SCRATCH / "outside-state.json")}))
+    watcher = launch("outside-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(outside_config)])
+    rejection = "outside the watchdog's directory scope"
+    hc("wait", watcher, "--output", rejection, "--timeout", "10")
+    outside_log = command(["hc", "read", "--lines", "100", watcher])
+    (SCRATCH / "outside-watchdog.log").write_text(outside_log)
+    assert rejection in outside_log, "Missing directory rejection"
+    assert received.read_bytes() == previous_delivery, "Reminder was delivered outside the current directory"
     print(json.dumps({"result": "passed", "evidence": str(SCRATCH),
                       "checks": ["isolated core", "OSC idle states", "background launch", "self excluded",
                                  "stale signal ignored", "conditional reminder delivered", "unchecked plan rejected",
-                                 "completion signal accepted", "watchdog exited zero", "one reminder only", "working worker suppresses reminder", "duplicate instance refused", "done counts as idle", "done orchestrator receives reminder",
-                                 "blocked worker keeps monitoring", "blocked orchestrator stops watchdog"]}))
+                                 "completion stops watchdog while orchestrator is working", "one reminder only", "working worker suppresses reminder", "duplicate instance refused", "done counts as idle", "done orchestrator receives reminder",
+                                 "blocked status keeps watchdog running", "explicit human blocker stops watchdog", "recorded block clears on resume",
+                                 "current directory permits delivery across different launch folders",
+                                 "current directory change prevents delivery"]}))
 
 
 try:

@@ -5,13 +5,13 @@ description: Set up or resume local multi-agent jobs with herdr-core (hc) by con
 
 # Herdr orchestrator
 
-Keep one orchestrator responsible for user interaction and for coordinating the other agents. Roles are responsibilities, not required separate sessions. Confirm owners and workflow before dispatching work.
+Keep one orchestrator responsible for user interaction and for coordinating the other agents. **Assign implementation slices to workers other than the orchestrator.** Keep implementation, debugging, and code or test fixes with the assigned worker so the orchestrator can retain the context of the whole job. Confirm owners and workflow before dispatching work.
 
 A **job** is the overall user goal, spanning all worker tasks, reviews, corrections, and integration. A **task** is one assignment within that job. Keep one job ID, checklist, and watchdog across its tasks; finishing a task does not finish the job.
 
 Use herdr-core (`hc`) for discovery, launch, messaging, and recovery. Read `hc --skill` and follow [local agent routing](references/local-agents.md) before acting. If `hc` or its live caller context is unavailable, report the setup blocker.
 
-**Every agent, including the orchestrator, communicates intentions through `hc` messages.** Assignments, questions, decisions, results, and blockers arrive as messages. Agents never poll each other for them. The background watchdog script alone polls for inactivity and sends the orchestrator a message when an unfinished job needs attention.
+**Every agent, including the orchestrator, communicates intentions through `hc` messages.** Assignments, questions, decisions, results, and blockers arrive as messages. Agents never poll each other for them. The background watchdog alone polls status and sends reminders when the team is inactive or the orchestrator has been working continuously for too long.
 
 **Send only to local agents on the same `hc` core.** Before each send or retry, verify the caller's and recipient's live `foreground.cwd` with `hc get --json`. Their current directories must match, or both must be inside the same explicitly configured directory prefix. Apply this check to watchdog reminders too. If locality is unknown, keep delivery pending and report the blocker in the current session.
 
@@ -40,7 +40,7 @@ Record the confirmed agreement and checklist in the job's in-tree plan file, ref
 
 Before dispatch, start the checklist in the job plan from the confirmed scope and every task and acceptance step you can identify, as `- [ ] ...`. It is provisional until the planner returns; reconcile it with the planner's tasks and dependencies before dispatching implementation. Include review, integration, and final verification where required. Add new work and corrections as unchecked items. Mark `- [x]` only when evidence satisfies the item's criteria; dispatched, running, or blocked work stays unchecked. Reopen items invalidated by later findings. Record user-authorized scope removals separately.
 
-After every result or blocker, reconcile the checklist and choose the next eligible unchecked item. If work is running, [wait for messages](#wait-for-messages). If no eligible work can proceed without human intervention, report the blocker, leave its items unchecked, and stop the watchdog. On resume, reconcile the checklist with artifacts before dispatch. Declare done only when every required item is checked and no requested work is missing. If the file was lost, rebuild it from the conversation's confirmed agreement and the evidence.
+After every result or blocker, reconcile the checklist and choose the next eligible unchecked item. If the next step depends on a running assignment or a busy worker, [wait for messages](#wait-for-messages). If no eligible work can proceed without human intervention, report the blocker, leave its items unchecked, and stop the watchdog. On resume, reconcile the checklist with artifacts before dispatch. Declare done only when every required item is checked and no requested work is missing. If the file was lost, rebuild it from the conversation's confirmed agreement and the evidence.
 
 ## Run the agreed job
 
@@ -75,8 +75,11 @@ Continue execution and review while the acceptance criteria advance; impose no d
 
 ## Wait for messages
 
-When any agent needs an assignment, answer, or handoff, wait for the incoming message. The orchestrator can use `hc wait --children any` as a blocking wait while child tasks run. Handle messages as they arrive in input. Leave handoffs pending until the required report arrives. When there's no eligible local work, yield to the next message. Agents must never repeatedly query another agent's terminal, logs, status, or artifacts to discover progress, and never request routine updates by ping.
+When all eligible workers for a slice are busy, keep the slice unchecked in the job plan and the watchdog running. Handle other confirmed responsibilities while waiting for a completion or blocker report, then dispatch the slice when an eligible worker is available. If the confirmed team lacks an owner for the slice, confirm a reassignment or report the blocker.
+
+When the next action depends on an assignment, answer, or handoff, yield the turn and resume on the incoming notification. Leave handoffs pending until the required report arrives. Do not invoke `hc wait` in this workflow. Agents must never repeatedly query another agent's terminal, logs, status, or artifacts to discover progress, and never request routine updates by ping.
 
 Use reports for handoff decisions. A runtime lifecycle or delivery-failure notification can trigger targeted technical diagnosis. Perform the [identity and directory check](references/local-agents.md#verify-locality-before-delivery) for each actual dispatch or retry.
 
-When the watchdog wakes the orchestrator, reconcile the checklist with reports already received. Continue eligible work, wait for pending messages, or stop the watchdog after making a final job decision.
+- On `WATCHDOG_RECONCILE`, reconcile the checklist with reports already received. Continue eligible work, wait for pending messages, or stop the watchdog after making a final job decision.
+- On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling workers and rely on incoming `hc` notification messages for results and blockers. Re-read this skill, keep implementation with the assigned workers, and yield the turn when the next action depends on a report.

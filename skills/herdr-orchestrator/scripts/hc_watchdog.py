@@ -20,6 +20,7 @@ import threading
 import time
 
 QUIET_STATES = {"idle", "done"}
+DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 
 
 def emit(event, **fields):
@@ -57,6 +58,7 @@ class Config:
     max_reminders: int = 3
     max_runtime_seconds: float = 86400
     cwd_prefix: Path | None = None
+    orchestrator_working_seconds: float = DEFAULT_ORCHESTRATOR_WORKING_SECONDS
 
     @classmethod
     def load(cls, path):
@@ -97,7 +99,7 @@ class Config:
             raw["cwd_prefix"] = Path(prefix).resolve()
         cfg = cls(**raw)
         for key in ["poll_seconds", "idle_seconds", "cooldown_seconds",
-                    "command_timeout", "max_runtime_seconds"]:
+                    "command_timeout", "max_runtime_seconds", "orchestrator_working_seconds"]:
             value = getattr(cfg, key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{key} must be finite and positive")
@@ -113,6 +115,8 @@ class Config:
         raw = dataclasses.asdict(self)
         if self.cwd_prefix is None:
             del raw["cwd_prefix"]  # Preserve state for configs that predate this option.
+        if self.orchestrator_working_seconds == DEFAULT_ORCHESTRATOR_WORKING_SECONDS:
+            del raw["orchestrator_working_seconds"]  # Resume existing jobs with the new default.
         return hashlib.sha256(json.dumps(raw, default=str, sort_keys=True).encode()).hexdigest()
 
 
@@ -183,22 +187,27 @@ def binding():
 
 def load_state(cfg):
     initial = {"version": 1, "config": cfg.fingerprint(), "binding": binding(),
-               "pending": False, "reminders": 0, "last_sent_wall": 0, "outcome": "monitoring"}
+               "pending": False, "reminders": 0, "last_sent_wall": 0, "outcome": "monitoring",
+               "working_reminder_attempted": False, "working_reminders": 0}
     if not cfg.state.exists():
         return initial
     data = json.loads(cfg.state.read_text())
     if not isinstance(data, dict) or any(data.get(k) != initial[k] for k in ["version", "config", "binding"]):
         raise ValueError("State belongs to a different config or hc session; use a new state file")
+    data.setdefault("working_reminder_attempted", False)
+    data.setdefault("working_reminders", 0)
     if (type(data.get("pending")) is not bool or type(data.get("reminders")) is not int
             or data["reminders"] < 0 or not isinstance(data.get("last_sent_wall"), (int, float))
-            or not math.isfinite(data["last_sent_wall"])):
+            or not math.isfinite(data["last_sent_wall"])
+            or type(data["working_reminder_attempted"]) is not bool
+            or type(data["working_reminders"]) is not int or data["working_reminders"] < 0):
         raise ValueError("Invalid watchdog state")
     return data
 
 
-class IdleGate:
-    def __init__(self, duration, poll):
-        self.duration, self.poll = duration, poll
+class StatusGate:
+    def __init__(self, duration, poll, states):
+        self.duration, self.poll, self.states = duration, poll, states
         self.reset()
 
     def reset(self):
@@ -207,7 +216,7 @@ class IdleGate:
 
     def observe(self, snapshot, now):
         members = frozenset(snapshot)
-        if not snapshot or any(s not in QUIET_STATES for s in snapshot.values()):
+        if not snapshot or any(s not in self.states for s in snapshot.values()):
             self.reset()
             return False
         if (self.since is None or members != self.members or self.previous is None
@@ -270,7 +279,7 @@ class HC:
             raise RuntimeError(f"Current working directory unavailable for {expected_id}")
         return Path(cwd).resolve()
 
-    def send(self, message):
+    def send(self, message, *, working=False):
         self.verify_core()
         self_id = os.environ.get("HC_TERMINAL_ID", "")
         if not re.fullmatch(r"t[0-9a-z]+", self_id):
@@ -287,10 +296,12 @@ class HC:
             raise RuntimeError(f"Orchestrator {recipient} is outside the watchdog's directory scope")
         status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status
-        if word not in QUIET_STATES:
-            raise RuntimeError("Orchestrator is no longer idle/done; reminder remains pending")
-        # hc supports --if idle, but not --if done. Never force delivery.
-        condition = ["--if", "idle"] if word == "idle" else []
+        allowed = {"working"} if working else QUIET_STATES
+        if word not in allowed:
+            expected = "working" if working else "idle/done"
+            raise RuntimeError(f"Orchestrator is no longer {expected}; reminder was not sent")
+        # hc supports --if idle/working. For done, rely on the live status check above.
+        condition = ["--if", word] if word != "done" else []
         return self.call(["send", "--json", *condition, recipient, message])
 
 
@@ -299,8 +310,9 @@ class Engine:
         self.cfg = cfg
         self.state = load_state(cfg)
         self.state["outcome"] = "monitoring"
-        self.gate = IdleGate(cfg.idle_seconds, cfg.poll_seconds)
-        # A restart never restores a partially observed idle interval.
+        self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, QUIET_STATES)
+        self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, {"working"})
+        # A restart never restores a partially observed interval.
         self.cooldown_until = None
 
     def save(self):
@@ -320,32 +332,59 @@ class Engine:
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
-        if self.state["pending"] and snapshot.get(self.cfg.orchestrator) == "working":
+        orchestrator_status = snapshot.get(self.cfg.orchestrator)
+        if self.state["pending"] and orchestrator_status == "working":
             self.state["pending"] = False
             self.save()
             emit("orchestrator_resumed")
-        ready = self.gate.observe(snapshot, now)
+        ready = self.idle_gate.observe(snapshot, now)
+        working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
+        if working_ready and not self.state["working_reminder_attempted"]:
+            return self.remind_working(send)
+        if (self.state["working_reminder_attempted"]
+                and orchestrator_status in {"idle", "done", "changed", "blocked", "error"}):
+            self.state["working_reminder_attempted"] = False
+            self.save()
         if (not ready or self.state["pending"] or now < self.cooldown_until
                 or self.state["reminders"] >= self.cfg.max_reminders):
             return "monitoring"
         number = self.state["reminders"] + 1
-        message = (f"Type: WATCHDOG_RECONCILE\nSubject: Reconcile idle job\n"
-                   f"Job/item: {self.cfg.run_id}\nMessage ID: {self.cfg.run_id}.watchdog.{number}\n"
-                   f"From: watchdog-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', 'watchdog')} | watchdog\n"
-                   f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n"
-                   f"Reconcile the checklist at {self.cfg.plan} with worker reports already received. "
-                   "Continue eligible work. If the job is complete or requires human intervention, "
-                   "stop the watchdog with its complete or block command.")
+        body = (f"Reconcile the checklist at {self.cfg.plan} with worker reports already received. "
+                "Continue eligible work. If the job is complete or requires human intervention, "
+                "stop the watchdog with its complete or block command.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         self.state.update(pending=True, reminders=number, last_sent_wall=time.time(), outcome="monitoring")
         self.save()
         self.cooldown_until = now + self.cfg.cooldown_seconds
-        self.gate.reset()
-        emit("reminder_attempt", number=number, destination=self.cfg.orchestrator)
-        result = send(message)
+        self.idle_gate.reset()
+        return self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
+
+    def remind_working(self, send):
+        number = self.state["working_reminders"] + 1
+        self.state.update(working_reminder_attempted=True, working_reminders=number)
+        self.save()
+        skill = Path(__file__).resolve().parents[1] / "SKILL.md"
+        body = ("Stop polling worker status, terminals, or logs. Rely on incoming hc notification messages "
+                "for worker results and blockers. If the next action depends on a report, yield this turn "
+                "and resume when the notification arrives.\n\n"
+                f"The watchdog has observed the orchestrator working for at least "
+                f"{self.cfg.orchestrator_working_seconds:g} seconds. Re-read {skill}, especially "
+                "Wait for messages, and leave implementation with the assigned workers.")
+        return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Return to orchestration",
+                                  number, body, working=True)
+
+    def send_reminder(self, send, kind, subject, number, body, *, working=False):
+        channel = ".working" if working else ""
+        message_id = f"{self.cfg.run_id}.watchdog{channel}.{number}"
+        message = (f"Type: {kind}\nSubject: {subject}\n"
+                   f"Job/item: {self.cfg.run_id}\nMessage ID: {message_id}\n"
+                   f"From: watchdog-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', 'watchdog')} | watchdog\n"
+                   f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
+        emit("reminder_attempt", number=number, kind=kind, message_id=message_id, destination=self.cfg.orchestrator)
+        result = send(message, working=True) if working else send(message)
         if not isinstance(result, dict) or type(result.get("turn")) is not int:
             raise ValueError("Ambiguous hc send response; reminder remains pending")
-        emit("reminder_returned", result=result)
+        emit("reminder_returned", message_id=message_id, result=result)
         return "sent"
 
 
@@ -386,7 +425,8 @@ def run(cfg):
                 if outcome == "blocked":
                     return 2
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                engine.gate.reset()
+                engine.idle_gate.reset()
+                engine.working_gate.reset()
                 emit("observation_or_delivery_error", detail=str(exc))
             stop.wait(cfg.poll_seconds)
         engine.state["outcome"] = "stopped"

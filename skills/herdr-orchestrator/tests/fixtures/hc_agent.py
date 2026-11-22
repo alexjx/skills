@@ -34,9 +34,11 @@ while True:
         if not chunk:
             break
         buffer += chunk
-        if b"WATCHDOG_RECONCILE" in buffer and (b"\r" in chunk or b"\n" in chunk):
+        working_reminder = b"WATCHDOG_ORCHESTRATOR_WORKING" in buffer
+        if (working_reminder or b"WATCHDOG_RECONCILE" in buffer) and (b"\r" in chunk or b"\n" in chunk):
             with a.received.open("ab") as stream:
                 stream.write(buffer + b"\n")
-            os.write(sys.stdout.fileno(), b"\r\nWATCHDOG_REMINDER_RECEIVED\r\n")
+            marker = b"WATCHDOG_WORKING_REMINDER_RECEIVED" if working_reminder else b"WATCHDOG_REMINDER_RECEIVED"
+            os.write(sys.stdout.fileno(), b"\r\n" + marker + b"\r\n")
             buffer = b""
             working_until = time.monotonic() + 1

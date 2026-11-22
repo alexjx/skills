@@ -159,12 +159,31 @@ def run():
     assert json.loads(Path(cfg["state"]).read_text())["outcome"] == "blocked"
     command([sys.executable, str(SCRIPT), "clear-block", "--config", str(cfg_path)])
     assert not Path(cfg["completion"]).exists(), "Resuming a blocked job must clear its stop decision"
+
+    for control, address in zip(controls, agents):
+        control.write_text("working")
+        wait_state(address, "working")
+    working_cfg = {**cfg, "run_id": cfg["run_id"] + "-working", "orchestrator_working_seconds": 2,
+                   "state": str(SCRATCH / "working-state.json")}
+    working_config = SCRATCH / "working-config.json"
+    working_config.write_text(json.dumps(working_cfg))
+    working_watcher = launch("working-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(working_config)])
+    hc("wait", agents[0], "--output", "WATCHDOG_WORKING_REMINDER_RECEIVED", "--timeout", "10")
+    assert b"WATCHDOG_ORCHESTRATOR_WORKING" in received.read_bytes(), "Reminder did not reach working orchestrator"
+    hc("wait", working_watcher, "--timeout", "2")
+    working_state = json.loads(Path(working_cfg["state"]).read_text())
+    assert working_state["working_reminders"] == 1 and working_state["reminders"] == 0, working_state
+    (SCRATCH / "working-watchdog.log").write_text(command(["hc", "read", "--lines", "100", working_watcher]))
+    hc("kill", working_watcher)
+
     previous_delivery = received.read_bytes()
     new_cwd = orchestrator_cwd.with_suffix(".next")
     new_cwd.write_text(str(other_directory))
     new_cwd.replace(orchestrator_cwd)
     controls[0].write_text("done")
     wait_state(agents[0], "done", cwd=other_directory)
+    controls[1].write_text("done")
+    wait_state(agents[1], "done")
     outside_label = label + "-outside"
     for address in agents:
         hc("label", address, outside_label)
@@ -182,6 +201,7 @@ def run():
     print(json.dumps({"result": "passed", "evidence": str(SCRATCH),
                       "checks": ["isolated core", "OSC idle states", "background launch", "self excluded",
                                  "stale signal ignored", "conditional reminder delivered", "unchecked plan rejected",
+                                 "working reminder delivered once with both agents working",
                                  "completion stops watchdog while orchestrator is working", "one reminder only", "working worker suppresses reminder", "duplicate instance refused", "done counts as idle", "done orchestrator receives reminder",
                                  "blocked status keeps watchdog running", "explicit human blocker stops watchdog", "recorded block clears on resume",
                                  "current directory permits delivery across different launch folders",

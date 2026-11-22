@@ -1,4 +1,5 @@
 """Isolated tests. No hc process or network required."""
+import hashlib
 import importlib.util
 import json
 import sys
@@ -22,7 +23,7 @@ def terminal(address, cwd, status="idle"):
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        self.gate = w.IdleGate(60, 10)
+        self.gate = w.StatusGate(60, 10, w.QUIET_STATES)
         self.idle = {"t1": "idle", "t2": "idle"}
 
     def test_consecutive_observations(self):
@@ -32,7 +33,7 @@ class GateTests(unittest.TestCase):
 
     def test_activity_or_unknown_resets(self):
         for status in ["working", "blocked", "error", "missing", None]:
-            gate = w.IdleGate(20, 10)
+            gate = w.StatusGate(20, 10, w.QUIET_STATES)
             gate.observe(self.idle, 0)
             self.assertFalse(gate.observe({"t1": "idle", "t2": status}, 10))
             self.assertFalse(gate.observe(self.idle, 20))
@@ -96,6 +97,7 @@ class FileTests(unittest.TestCase):
                         dict(orchestrator="--force"), dict(agents=[]),
                         dict(orchestrator="t9"), dict(label="bad"),
                         dict(run_id=""), dict(max_reminders=True),
+                        dict(orchestrator_working_seconds=0), dict(orchestrator_working_seconds=True),
                         dict(poll_seconds=float("nan")), dict(unexpected=1),
                         dict(completion=str(self.plan)), dict(cwd_prefix="relative"),
                         dict(cwd_prefix=1)]:
@@ -124,6 +126,18 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.load_state(w.Config.load(self.config_path))
 
+    def test_previous_state_resumes_with_default_working_threshold(self):
+        old_config = w.dataclasses.asdict(self.config)
+        del old_config["orchestrator_working_seconds"]
+        del old_config["cwd_prefix"]
+        fingerprint = hashlib.sha256(json.dumps(old_config, default=str, sort_keys=True).encode()).hexdigest()
+        w.atomic_json(self.config.state, {"version": 1, "config": fingerprint, "binding": w.binding(),
+                                         "pending": True, "reminders": 1, "last_sent_wall": 0})
+        engine = w.Engine(self.config)
+        self.assertTrue(engine.state["pending"])
+        self.assertEqual(engine.state["reminders"], 1)
+        self.assertEqual(engine.state["working_reminders"], 0)
+
     def test_reminder_is_one_message_and_conditional_send(self):
         client = w.HC(self.config)
         sender = {**terminal("t9", self.root), "cwd": "/launch/one"}
@@ -150,6 +164,80 @@ class FileTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "directory"):
                         client.send("reconcile")
                 self.assertNotIn("send", [c.args[0][0] for c in call.call_args_list])
+
+    def test_working_reminder_requires_live_working_status_and_local_directory(self):
+        client = w.HC(self.config)
+        preflight = [{"core": {"id": "test-core"}}, terminal("t9", self.root)]
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}):
+            with patch.object(client, "call", side_effect=[
+                    *preflight, terminal("t1", self.root, "working"), {"turn": 1}]) as call:
+                client.send("steer", working=True)
+                self.assertEqual(call.call_args.args[0], ["send", "--json", "--if", "working", "t1", "steer"])
+            for target in [terminal("t1", self.root, "done"), terminal("t1", self.root, "blocked"),
+                           terminal("t1", self.root / "other", "working")]:
+                with patch.object(client, "call", side_effect=[*preflight, target]) as call:
+                    with self.assertRaises(RuntimeError):
+                        client.send("steer", working=True)
+                    self.assertEqual(call.call_count, 3)
+
+    def test_working_reminder_after_thirty_minutes_even_with_busy_worker(self):
+        engine = w.Engine(self.config)
+        active = {"t1": "working", "t2": "working"}
+        for now in range(0, 1800, 10):
+            engine.step(active, now, lambda *_args, **_kwargs: self.fail("sent before threshold"))
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step(active, 1800, send)
+            engine.step(active, 1810, send)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", message)
+        self.assertIn("Stop polling worker status, terminals, or logs.", message)
+        self.assertIn("Rely on incoming hc notification messages", message)
+        self.assertIn("Re-read", message)
+        self.assertNotIn("hc wait", message)
+        self.assertEqual(send.call_args.kwargs, {"working": True})
+        self.assertEqual(engine.state["working_reminders"], 1)
+        self.assertEqual(engine.state["reminders"], 0)
+
+    def test_working_reminder_is_independent_of_idle_limit_and_rearms_after_quiet(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20, idle_seconds=20, max_reminders=1)
+        engine = w.Engine(cfg)
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            for now in range(0, 111, 10):
+                status = "working" if 30 <= now <= 60 or now >= 90 else "idle"
+                engine.step({"t1": status, "t2": "idle"}, now, send)
+        self.assertEqual(engine.state["reminders"], 1)
+        self.assertEqual(engine.state["working_reminders"], 2)
+        self.assertEqual([c.kwargs for c in send.call_args_list], [{}, {"working": True}, {"working": True}])
+
+    def test_sampling_gap_and_nonworking_status_restart_working_interval(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
+        engine = w.Engine(cfg)
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            for now, status in [(0, "working"), (10, "working"), (40, "working"), (50, "working"),
+                                (60, "blocked"), (70, "working"), (80, "working")]:
+                engine.step({"t1": status, "t2": "working"}, now, send)
+            send.assert_not_called()
+            engine.step({"t1": "working", "t2": "working"}, 90, send)
+            send.assert_called_once()
+
+    def test_uncertain_working_delivery_is_not_duplicated_after_restart(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
+        engine = w.Engine(cfg)
+        active = {"t1": "working", "t2": "idle"}
+        with patch.object(w.HC, "send", side_effect=TimeoutError("uncertain delivery")) as send:
+            engine.step(active, 0, send)
+            engine.step(active, 10, send)
+            with self.assertRaises(TimeoutError):
+                engine.step(active, 20, send)
+        restarted = w.Engine(cfg)
+        with patch.object(w.HC, "send") as send:
+            for now in [30, 40, 50, 60]:
+                restarted.step(active, now, send)
+            restarted.step({"t1": "missing", "t2": "idle"}, 70, send)
+            for now in [80, 90, 100]:
+                restarted.step(active, now, send)
+            send.assert_not_called()
 
     def test_reminder_prefix_uses_directory_components_for_both_endpoints(self):
         prefix = self.root / "project"
@@ -215,7 +303,7 @@ class FileTests(unittest.TestCase):
                              {"t1": "idle", "t2": "missing", "t3": "working"})
 
     def test_membership_change_even_when_new_member_is_idle(self):
-        gate = w.IdleGate(20, 10)
+        gate = w.StatusGate(20, 10, w.QUIET_STATES)
         gate.observe({"t1": "idle"}, 0)
         gate.observe({"t1": "idle"}, 10)
         self.assertFalse(gate.observe({"t1": "idle", "t3": "idle"}, 20))

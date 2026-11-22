@@ -20,7 +20,14 @@ import threading
 import time
 
 QUIET_STATES = {"idle", "done"}
+WORKING_STATES = {"working"}
+NOTIFIABLE_STATES = QUIET_STATES | WORKING_STATES
+TERMINAL_ID = re.compile(r"t[0-9a-z]+")
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
+
+
+class DeliveryNotAttempted(RuntimeError):
+    """Herdr did not reach the point of typing the reminder."""
 
 
 def emit(event, **fields):
@@ -76,7 +83,7 @@ class Config:
         agents = raw.get("agents")
         if not isinstance(agents, list) or not agents:
             raise ValueError("agents must be a nonempty list of unique local terminal IDs")
-        if any(not isinstance(a, str) or not re.fullmatch(r"t[0-9a-z]+", a) for a in agents):
+        if any(not isinstance(a, str) or not TERMINAL_ID.fullmatch(a) for a in agents):
             raise ValueError("PoC supports local canonical tN terminal IDs only")
         if len(set(agents)) != len(agents):
             raise ValueError("Duplicate required agents")
@@ -188,7 +195,8 @@ def binding():
 def load_state(cfg):
     initial = {"version": 1, "config": cfg.fingerprint(), "binding": binding(),
                "pending": False, "reminders": 0, "last_sent_wall": 0, "outcome": "monitoring",
-               "working_reminder_attempted": False, "working_reminders": 0}
+               "working_reminder_attempted": False, "working_reminders": 0,
+               "worker_error_alerted": [], "worker_error_reminders": 0}
     if not cfg.state.exists():
         return initial
     data = json.loads(cfg.state.read_text())
@@ -196,11 +204,16 @@ def load_state(cfg):
         raise ValueError("State belongs to a different config or hc session; use a new state file")
     data.setdefault("working_reminder_attempted", False)
     data.setdefault("working_reminders", 0)
+    alerted = data.setdefault("worker_error_alerted", [])
+    data.setdefault("worker_error_reminders", 0)
     if (type(data.get("pending")) is not bool or type(data.get("reminders")) is not int
             or data["reminders"] < 0 or not isinstance(data.get("last_sent_wall"), (int, float))
             or not math.isfinite(data["last_sent_wall"])
             or type(data["working_reminder_attempted"]) is not bool
-            or type(data["working_reminders"]) is not int or data["working_reminders"] < 0):
+            or type(data["working_reminders"]) is not int or data["working_reminders"] < 0
+            or not isinstance(alerted, list)
+            or any(not isinstance(ident, str) or not TERMINAL_ID.fullmatch(ident) for ident in alerted)
+            or type(data["worker_error_reminders"]) is not int or data["worker_error_reminders"] < 0):
         raise ValueError("Invalid watchdog state")
     return data
 
@@ -235,7 +248,10 @@ class HC:
         result = subprocess.run(["hc", *args], capture_output=True, text=True,
                                 timeout=self.cfg.command_timeout, check=False)
         if result.returncode:
-            raise RuntimeError(f"hc {args[0]} failed ({result.returncode}): {result.stderr.strip()[:1000]}")
+            detail = f"hc {args[0]} failed ({result.returncode}): {result.stderr.strip()[:1000]}"
+            if args[0] == "send" and result.returncode == 10:  # Status condition failed before delivery.
+                raise DeliveryNotAttempted(detail)
+            raise RuntimeError(detail)
         return json.loads(result.stdout)
 
     def verify_core(self):
@@ -251,9 +267,9 @@ class HC:
             raise ValueError("Unsupported hc ls JSON")
         snapshot = {}
         for entry in data["terminals"]:
-            if not isinstance(entry, dict) or not isinstance(entry.get("address"), str):
+            ident = entry.get("address") if isinstance(entry, dict) else None
+            if not isinstance(ident, str) or not TERMINAL_ID.fullmatch(ident):
                 raise ValueError("Invalid hc terminal record")
-            ident = entry["address"]
             if ident == self_id:
                 continue
             if ident in snapshot:
@@ -279,10 +295,17 @@ class HC:
             raise RuntimeError(f"Current working directory unavailable for {expected_id}")
         return Path(cwd).resolve()
 
-    def send(self, message, *, working=False):
+    def send(self, message, *, statuses=QUIET_STATES):
+        try:
+            route = self.delivery_route(statuses)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise DeliveryNotAttempted(str(exc)) from exc
+        return self.call(["send", "--json", *route, message])
+
+    def delivery_route(self, statuses):
         self.verify_core()
         self_id = os.environ.get("HC_TERMINAL_ID", "")
-        if not re.fullmatch(r"t[0-9a-z]+", self_id):
+        if not TERMINAL_ID.fullmatch(self_id):
             raise RuntimeError("Unable to verify local watchdog terminal ID")
         sender = self.call(["get", "--json", self_id])
         sender_cwd = self.live_directory(sender, self_id)
@@ -296,13 +319,11 @@ class HC:
             raise RuntimeError(f"Orchestrator {recipient} is outside the watchdog's directory scope")
         status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status
-        allowed = {"working"} if working else QUIET_STATES
-        if word not in allowed:
-            expected = "working" if working else "idle/done"
-            raise RuntimeError(f"Orchestrator is no longer {expected}; reminder was not sent")
+        if word not in statuses:
+            raise RuntimeError(f"Orchestrator status {word!r} does not allow this reminder")
         # hc supports --if idle/working. For done, rely on the live status check above.
         condition = ["--if", word] if word != "done" else []
-        return self.call(["send", "--json", *condition, recipient, message])
+        return [*condition, recipient]
 
 
 class Engine:
@@ -311,7 +332,7 @@ class Engine:
         self.state = load_state(cfg)
         self.state["outcome"] = "monitoring"
         self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, QUIET_STATES)
-        self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, {"working"})
+        self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, WORKING_STATES)
         # A restart never restores a partially observed interval.
         self.cooldown_until = None
 
@@ -339,6 +360,8 @@ class Engine:
             emit("orchestrator_resumed")
         ready = self.idle_gate.observe(snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
+        if self.notify_worker_errors(snapshot, send):
+            return "sent"
         if working_ready and not self.state["working_reminder_attempted"]:
             return self.remind_working(send)
         if (self.state["working_reminder_attempted"]
@@ -359,6 +382,35 @@ class Engine:
         self.idle_gate.reset()
         return self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
 
+    def notify_worker_errors(self, snapshot, send):
+        alerted = self.state["worker_error_alerted"]
+        still_alerted = [ident for ident in alerted if snapshot.get(ident) in {"error", "missing", None}]
+        if still_alerted != alerted:
+            self.state["worker_error_alerted"] = still_alerted
+            self.save()
+        failed = sorted(ident for ident, state in snapshot.items()
+                        if state == "error" and ident != self.cfg.orchestrator and ident not in still_alerted)
+        if not failed or snapshot.get(self.cfg.orchestrator) not in NOTIFIABLE_STATES | {"changed"}:
+            return
+
+        reads = "\n".join(f"- hc read --lines 100 {ident}" for ident in failed)
+        body = (f"The watchdog observed error status for {', '.join(failed)}. Inspect the affected "
+                f"terminals to diagnose the failure.\n\n{reads}\n\n"
+                f"Keep their assignments pending in {self.cfg.plan}. Use the output and job plan to "
+                "recover the assigned worker from its last checkpoint or follow the agreed reassignment "
+                "and blocker process.")
+        number = self.state["worker_error_reminders"] + 1
+        # Persist the attempted notification before delivery to avoid duplicates after an uncertain send.
+        self.state.update(worker_error_alerted=still_alerted + failed, worker_error_reminders=number)
+        self.save()
+        try:
+            return self.send_reminder(send, "WATCHDOG_WORKER_ERROR", "Recover failed workers", number, body,
+                                      channel=".worker-error", statuses=NOTIFIABLE_STATES)
+        except DeliveryNotAttempted:
+            self.state.update(worker_error_alerted=still_alerted, worker_error_reminders=number - 1)
+            self.save()
+            raise
+
     def remind_working(self, send):
         number = self.state["working_reminders"] + 1
         self.state.update(working_reminder_attempted=True, working_reminders=number)
@@ -371,17 +423,16 @@ class Engine:
                 f"{self.cfg.orchestrator_working_seconds:g} seconds. Re-read {skill}, especially "
                 "Wait for messages, and leave implementation with the assigned workers.")
         return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Return to orchestration",
-                                  number, body, working=True)
+                                  number, body, channel=".working", statuses=WORKING_STATES)
 
-    def send_reminder(self, send, kind, subject, number, body, *, working=False):
-        channel = ".working" if working else ""
+    def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
         message_id = f"{self.cfg.run_id}.watchdog{channel}.{number}"
         message = (f"Type: {kind}\nSubject: {subject}\n"
                    f"Job/item: {self.cfg.run_id}\nMessage ID: {message_id}\n"
                    f"From: watchdog-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', 'watchdog')} | watchdog\n"
                    f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
         emit("reminder_attempt", number=number, kind=kind, message_id=message_id, destination=self.cfg.orchestrator)
-        result = send(message, working=True) if working else send(message)
+        result = send(message, **delivery)
         if not isinstance(result, dict) or type(result.get("turn")) is not int:
             raise ValueError("Ambiguous hc send response; reminder remains pending")
         emit("reminder_returned", message_id=message_id, result=result)
@@ -390,7 +441,7 @@ class Engine:
 
 def run(cfg):
     self_id = os.environ.get("HC_TERMINAL_ID", "")
-    if not re.fullmatch(r"t[0-9a-z]+", self_id):
+    if not TERMINAL_ID.fullmatch(self_id):
         raise ValueError("Launch watchdog inside local hc run --bg")
     if self_id in cfg.agents:
         raise ValueError("Watchdog cannot be a monitored agent or orchestrator")

@@ -17,6 +17,11 @@ previous = None
 buffer = b""
 working_until = 0
 current_cwd = None
+notification_markers = {
+    b"WATCHDOG_RECONCILE": b"WATCHDOG_REMINDER_RECEIVED",
+    b"WATCHDOG_ORCHESTRATOR_WORKING": b"WATCHDOG_WORKING_REMINDER_RECEIVED",
+    b"WATCHDOG_WORKER_ERROR": b"WATCHDOG_WORKER_ERROR_RECEIVED",
+}
 while True:
     if a.cwd_file:
         requested_cwd = a.cwd_file.read_text().strip()
@@ -28,17 +33,18 @@ while True:
         # OSC 7501 uses colon-delimited key=value fields, not JSON.
         record = "app=watchdog-fixture:state=" + state
         os.write(sys.stdout.fileno(), ("\x1b]7501;" + record + "\x07").encode())
+        if state == "error":
+            os.write(sys.stdout.fileno(), b"\r\nFixture API error: upstream timed out\r\n")
         previous = state
     if select.select([sys.stdin], [], [], 0.05)[0]:
         chunk = os.read(sys.stdin.fileno(), 65536)
         if not chunk:
             break
         buffer += chunk
-        working_reminder = b"WATCHDOG_ORCHESTRATOR_WORKING" in buffer
-        if (working_reminder or b"WATCHDOG_RECONCILE" in buffer) and (b"\r" in chunk or b"\n" in chunk):
+        marker = next((marker for kind, marker in notification_markers.items() if kind in buffer), None)
+        if marker and (b"\r" in chunk or b"\n" in chunk):
             with a.received.open("ab") as stream:
                 stream.write(buffer + b"\n")
-            marker = b"WATCHDOG_WORKING_REMINDER_RECEIVED" if working_reminder else b"WATCHDOG_REMINDER_RECEIVED"
             os.write(sys.stdout.fileno(), b"\r\n" + marker + b"\r\n")
             buffer = b""
             working_until = time.monotonic() + 1

@@ -95,7 +95,7 @@ When a verified caller holds both duties in the role map, transition locally. If
 
 ## Role execution
 
-One agent holding several roles must execute every role's work, not just route it. The orchestrator performs combined planning/design locally, records the actual deliverables in the checklist, and resolves their blocking questions before dispatching dependent implementation. Local work has the same acceptance criteria as delegated work; no self-messages are needed.
+An agent holding several roles executes each role's work. The orchestrator performs assigned planning, design, and review locally. Record each local deliverable in the job plan and apply the same acceptance criteria as for a separately assigned agent. Use the [local review handoff](../SKILL.md#run-the-agreed-job) for combined reviewer duties.
 
 | Role | Responsibility and outcome |
 | --- | --- |
@@ -103,7 +103,7 @@ One agent holding several roles must execute every role's work, not just route i
 | Planner | Read the request, repository instructions, and relevant context. Produce the scoped task plan, dependencies, sequence, and criteria. Return unresolved choices to orchestrator, or resolve them locally when combined. Dispatch only with orchestrator duties. |
 | Designer | Personally read relevant repository documents, instructions, and code. Design data flow, boundaries, interfaces, and failure handling using appropriate engineering practices and repository conventions. Author and correct repository design documents with concrete implementation decisions. Never delegate design or its edits. Resolve blocking design questions before coding, including when combined with orchestrator. |
 | Coder | Follow the [implementation ownership rule](../SKILL.md#herdr-orchestrator). Verify the base, implement assigned code and tests in the assigned workspace, follow the design, report design gaps, run checks, commit as authorized, and report the candidate and evidence. |
-| Reviewer | Review the exact base/head against criteria. Request missing context with BLOCKED and defer judgment. Return approval/evidence or findings; the orchestrator dispatches integration or corrections. Design fixes go to the designer, code/tests to the coder, plans to the planner. |
+| Reviewer | Review the exact base/head against criteria. When combined with the orchestrator, record the decision and evidence in the job plan. A separate reviewer returns the decision and evidence to the orchestrator or reports missing context with `BLOCKED`. Design fixes go to the designer, code and test fixes to the coder, and plan fixes to the planner. |
 | Integrator | Integrate only approved heads; record source/resulting heads. Report newly unblocked work to the orchestrator. Verify the final commit and return results. Preserve state; escalate unclear conflicts or failures. Publishing/merging require authorization. |
 
 When alone, use the existing workspace; use separate writable worktrees only for concurrent agents. On corrections, keep the original review base and start from the prior candidate head; review the full diff again. Only the integration owner writes the integration branch; serialize integrations and review behavioral conflict resolutions.
@@ -128,9 +128,9 @@ Two consecutive no-progress rounds signal a loop: inspect history and root cause
 
 ## Example flow
 
-After planning/design, the orchestrator sends IMPLEMENTATION_TASK to the coder, who returns IMPLEMENTATION_COMPLETE with evidence. The orchestrator sends REVIEW_REQUEST; the reviewer returns REVIEW_COMPLETE with findings or approval. The orchestrator then sends a correction assignment to the coder or INTEGRATION_REQUEST to the integrator, who returns its outcome. Worker reports contain only outcomes and evidence, never the next action. The orchestrator verifies results, updates the checklist, and dispatches remaining work.
+After planning and design, the orchestrator sends `IMPLEMENTATION_TASK` to the coder, who returns `IMPLEMENTATION_COMPLETE` with evidence. With a separate reviewer in the role map, the orchestrator sends `REVIEW_REQUEST` to that reviewer and receives `REVIEW_COMPLETE` with a decision and evidence. It then sends a correction assignment to the artifact owner or advances the approved candidate to integration.
 
-In a two-agent job the orchestrator may also review: the coder sends IMPLEMENTATION_COMPLETE to it, and shared roles continue locally. After parser integration, the checklist might read:
+When the orchestrator also owns review, it receives `IMPLEMENTATION_COMPLETE`, inspects the exact base and head itself, and records its decision and evidence in the job plan. It then routes any corrections or advances the approved candidate to integration. After parser integration, the checklist might read:
 
 - [x] Implement, review, and integrate parser
 - [ ] Implement and review round-trip test

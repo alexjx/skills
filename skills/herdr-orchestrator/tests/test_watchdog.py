@@ -171,13 +171,13 @@ class FileTests(unittest.TestCase):
         with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}):
             with patch.object(client, "call", side_effect=[
                     *preflight, terminal("t1", self.root, "working"), {"turn": 1}]) as call:
-                client.send("steer", working=True)
+                client.send("steer", statuses=w.WORKING_STATES)
                 self.assertEqual(call.call_args.args[0], ["send", "--json", "--if", "working", "t1", "steer"])
             for target in [terminal("t1", self.root, "done"), terminal("t1", self.root, "blocked"),
                            terminal("t1", self.root / "other", "working")]:
                 with patch.object(client, "call", side_effect=[*preflight, target]) as call:
                     with self.assertRaises(RuntimeError):
-                        client.send("steer", working=True)
+                        client.send("steer", statuses=w.WORKING_STATES)
                     self.assertEqual(call.call_count, 3)
 
     def test_working_reminder_after_thirty_minutes_even_with_busy_worker(self):
@@ -195,7 +195,7 @@ class FileTests(unittest.TestCase):
         self.assertIn("Rely on incoming hc notification messages", message)
         self.assertIn("Re-read", message)
         self.assertNotIn("hc wait", message)
-        self.assertEqual(send.call_args.kwargs, {"working": True})
+        self.assertEqual(send.call_args.kwargs, {"statuses": w.WORKING_STATES})
         self.assertEqual(engine.state["working_reminders"], 1)
         self.assertEqual(engine.state["reminders"], 0)
 
@@ -208,7 +208,8 @@ class FileTests(unittest.TestCase):
                 engine.step({"t1": status, "t2": "idle"}, now, send)
         self.assertEqual(engine.state["reminders"], 1)
         self.assertEqual(engine.state["working_reminders"], 2)
-        self.assertEqual([c.kwargs for c in send.call_args_list], [{}, {"working": True}, {"working": True}])
+        self.assertEqual([c.kwargs for c in send.call_args_list],
+                         [{}, {"statuses": w.WORKING_STATES}, {"statuses": w.WORKING_STATES}])
 
     def test_sampling_gap_and_nonworking_status_restart_working_interval(self):
         cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
@@ -443,7 +444,7 @@ class FileTests(unittest.TestCase):
             for state in ["working", "blocked", "error", None]:
                 with patch.object(client, "call", side_effect=[
                         *preflight, terminal("t1", self.root, state)]) as call:
-                    with self.assertRaisesRegex(RuntimeError, "no longer idle/done"):
+                    with self.assertRaisesRegex(w.DeliveryNotAttempted, "does not allow this reminder"):
                         client.send("reconcile")
                     self.assertEqual(call.call_count, 3)
 
@@ -487,6 +488,52 @@ class FileTests(unittest.TestCase):
         self.assertFalse(engine.state["pending"])
         self.assertEqual(engine.state["outcome"], "monitoring")
         self.assertEqual(engine.step(idle, 80, lambda _: self.fail()), "monitoring")
+
+    def test_worker_error_notifies_done_orchestrator_immediately(self):
+        engine = w.Engine(self.config)
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step({"t1": "done", "t2": "working"}, 0, send)
+            send.assert_not_called()
+            engine.step({"t1": "done", "t2": "error"}, 10, send)
+            send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertIn("WATCHDOG_WORKER_ERROR", message)
+        self.assertIn("hc read --lines 100 t2", message)
+
+    def test_worker_errors_notify_working_orchestrator_and_rearm_after_recovery(self):
+        engine = w.Engine(self.config)
+        errors = {"t1": "working", "t2": "error", "t3": "error"}
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step(errors, 0, send)
+            w.Engine(self.config).step(errors, 10, send)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs, {"statuses": w.NOTIFIABLE_STATES})
+            self.assertIn("hc read --lines 100 t3", send.call_args.args[0])
+            engine.step({**errors, "t2": "working"}, 20, send)
+            engine.step(errors, 30, send)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("hc read --lines 100 t2", send.call_args.args[0])
+            self.assertNotIn("hc read --lines 100 t3", send.call_args.args[0])
+
+    def test_worker_error_defers_until_recipient_can_receive_and_retries_preflight_failure(self):
+        engine = w.Engine(self.config)
+        with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("status changed"), {"turn": 1}]) as send:
+            engine.step({"t1": "blocked", "t2": "error"}, 0, send)
+            send.assert_not_called()
+            with self.assertRaises(w.DeliveryNotAttempted):
+                engine.step({"t1": "idle", "t2": "error"}, 10, send)
+            engine.step({"t1": "idle", "t2": "error"}, 20, send)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
+    def test_uncertain_worker_error_delivery_is_not_repeated(self):
+        engine = w.Engine(self.config)
+        errors = {"t1": "idle", "t2": "error"}
+        with patch.object(w.HC, "send", side_effect=TimeoutError("uncertain delivery")) as send:
+            with self.assertRaises(TimeoutError):
+                engine.step(errors, 0, send)
+            w.Engine(self.config).step(errors, 10, send)
+            send.assert_called_once()
 
 
 

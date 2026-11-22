@@ -1,6 +1,6 @@
 # hc watchdog
 
-The orchestrator MUST configure, launch, supervise, and stop one watchdog for the job. The watchdog polls agent status and sends two kinds of reminders while the job remains open. It prompts reconciliation when the whole team is inactive and steers the orchestrator back to message-based coordination during a long working interval.
+The orchestrator MUST configure, launch, supervise, and stop one watchdog for the job. The watchdog polls agent status and notifies the orchestrator when a worker reports an error, the team is inactive, or the orchestrator has been working for too long.
 
 Job means the overall user goal, not an individual worker assignment. Reuse the same watchdog, run ID, label, and checklist across all tasks and phases. Signal completion only when the entire goal is verified complete. A new task does not require a new watchdog or run ID.
 
@@ -16,7 +16,7 @@ Before dispatching any work, including planning:
 - Write the config below and launch one watchdog. Record its terminal address and config path in the job plan. Never put the watchdog in `agents`.
 - Check `hc get --json <watchdog>` and `hc read <watchdog>`. Require a live process within the same [directory scope](local-agents.md#verify-locality-before-delivery), `started` then `agents` log events, known statuses for required agents, and no errors before dispatch. The watchdog itself has no agent status.
 
-On resume, inspect the existing watchdog and verify its directory scope. Recover watchdog failures before further dispatch. Follow the [reminder handling rules](../SKILL.md#wait-for-messages) for both kinds of reminders.
+On resume, inspect the existing watchdog and verify its directory scope. Recover watchdog failures before further dispatch. Follow the [notification handling rules](../SKILL.md#wait-for-messages).
 
 ## Configuration
 
@@ -81,7 +81,8 @@ Confirm the outcome in the state file when the watchdog's exit notification arri
 - Monitor only job-labelled terminals plus required IDs, excluding self. Verify core identity.
 - `WATCHDOG_RECONCILE` fires after all monitored agents, including the orchestrator, remain `idle` or `done` for `idle_seconds`. Other states and membership or detected turn changes reset its timer. Use `hc send --if idle` for idle and `hc send` after a live `done` check for done. Observing the orchestrator `working` rearms idle reminders, subject to their cooldown and attempt limit. If activity was missed, inspect delivery before clearing `pending` with the watchdog stopped.
 - `WATCHDOG_ORCHESTRATOR_WORKING` fires after the orchestrator is continuously observed as `working` for `orchestrator_working_seconds`, regardless of worker status. Use `hc send --if working`. Attempt once per working interval, with the attempt recorded across restarts. A known transition out of `working` rearms it. Unknown or missing status resets timing without rearming an attempted reminder.
-- Before either send, recheck the core, both endpoints' live current directories, and the orchestrator's status. Send without `--force`. Save reminder intent before sending and inspect delivery before retrying uncertain sends. Query errors and long sampling gaps reset both timers. Polling can miss transitions between observations.
+- `WATCHDOG_WORKER_ERROR` alerts an `idle`, `done`, or `working` orchestrator on the first observed worker error it can deliver. It lists the affected terminals and targeted `hc read` commands. It is independent of both reminder timers and budgets. Unresolved errors remain eligible when delivery could not start. Once a send is attempted, the watchdog suppresses duplicate alerts across restarts until it observes the worker leave `error`.
+- Before any send, recheck the core, both endpoints' live current directories, and the orchestrator's status. Send without `--force`. Save reminder intent before sending and inspect delivery before retrying uncertain sends. Query errors and long sampling gaps reset both timers. Polling can miss transitions between observations.
 - Job shutdown follows an explicit `complete` or `block` decision. Runtime expiry exits 2 incomplete. SIGINT/SIGTERM/SIGHUP stops without success. In-flight calls remain bounded by `command_timeout`.
 - Duplicate instances sharing state are refused. Corrupt state or changed config/core binding fails startup.
 

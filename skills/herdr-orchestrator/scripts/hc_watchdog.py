@@ -194,7 +194,7 @@ def binding():
 
 def load_state(cfg):
     initial = {"version": 1, "config": cfg.fingerprint(), "binding": binding(),
-               "pending": False, "reminders": 0, "last_sent_wall": 0, "outcome": "monitoring",
+               "pending": False, "reminders": 0, "idle_attempts": 0, "last_sent_wall": 0, "outcome": "monitoring",
                "working_reminder_attempted": False, "working_reminders": 0,
                "worker_error_alerted": [], "worker_error_reminders": 0}
     if not cfg.state.exists():
@@ -202,12 +202,14 @@ def load_state(cfg):
     data = json.loads(cfg.state.read_text())
     if not isinstance(data, dict) or any(data.get(k) != initial[k] for k in ["version", "config", "binding"]):
         raise ValueError("State belongs to a different config or hc session; use a new state file")
+    data.setdefault("idle_attempts", 0)
     data.setdefault("working_reminder_attempted", False)
     data.setdefault("working_reminders", 0)
     alerted = data.setdefault("worker_error_alerted", [])
     data.setdefault("worker_error_reminders", 0)
     if (type(data.get("pending")) is not bool or type(data.get("reminders")) is not int
-            or data["reminders"] < 0 or not isinstance(data.get("last_sent_wall"), (int, float))
+            or data["reminders"] < 0 or type(data["idle_attempts"]) is not int or data["idle_attempts"] < 0
+            or not isinstance(data.get("last_sent_wall"), (int, float))
             or not math.isfinite(data["last_sent_wall"])
             or type(data["working_reminder_attempted"]) is not bool
             or type(data["working_reminders"]) is not int or data["working_reminders"] < 0
@@ -335,6 +337,7 @@ class Engine:
         self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, WORKING_STATES)
         # A restart never restores a partially observed interval.
         self.cooldown_until = None
+        self.idle_suppression = None
 
     def save(self):
         atomic_json(self.cfg.state, self.state)
@@ -354,9 +357,13 @@ class Engine:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
         orchestrator_status = snapshot.get(self.cfg.orchestrator)
-        if self.state["pending"] and orchestrator_status == "working":
-            self.state["pending"] = False
+        resumed = self.state["pending"] and orchestrator_status == "working"
+        if resumed or (self.state["idle_attempts"] and "working" in snapshot.values()):
+            self.state["idle_attempts"] = 0
+            if resumed:
+                self.state["pending"] = False
             self.save()
+        if resumed:
             emit("orchestrator_resumed")
         ready = self.idle_gate.observe(snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
@@ -368,8 +375,22 @@ class Engine:
                 and orchestrator_status in {"idle", "done", "changed", "blocked", "error"}):
             self.state["working_reminder_attempted"] = False
             self.save()
-        if (not ready or self.state["pending"] or now < self.cooldown_until
-                or self.state["reminders"] >= self.cfg.max_reminders):
+        if not ready:
+            self.idle_suppression = None
+            return "monitoring"
+        if self.state["pending"]:
+            reason = "awaiting_orchestrator_activity"
+        elif self.state["idle_attempts"] >= self.cfg.max_reminders:
+            reason = "idle_attempt_limit"
+        elif now < self.cooldown_until:
+            reason = "cooldown"
+        else:
+            reason = None
+        if reason != self.idle_suppression:
+            self.idle_suppression = reason
+            if reason:
+                emit("idle_reminder_suppressed", reason=reason, attempts=self.state["idle_attempts"])
+        if reason:
             return "monitoring"
         number = self.state["reminders"] + 1
         workers = ", ".join(sorted(ident for ident in snapshot if ident != self.cfg.orchestrator)) or "none"
@@ -379,11 +400,17 @@ class Engine:
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
                 "handoffs pending. Follow Reconcile an idle job in the herdr-orchestrator skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
-        self.state.update(pending=True, reminders=number, last_sent_wall=time.time(), outcome="monitoring")
+        self.state.update(pending=True, reminders=number, idle_attempts=self.state["idle_attempts"] + 1,
+                          last_sent_wall=time.time(), outcome="monitoring")
         self.save()
         self.cooldown_until = now + self.cfg.cooldown_seconds
         self.idle_gate.reset()
-        return self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
+        try:
+            return self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
+        except DeliveryNotAttempted:
+            self.state["pending"] = False
+            self.save()
+            raise
 
     def notify_worker_errors(self, snapshot, send):
         alerted = self.state["worker_error_alerted"]

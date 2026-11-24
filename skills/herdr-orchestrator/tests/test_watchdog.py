@@ -136,6 +136,7 @@ class FileTests(unittest.TestCase):
         engine = w.Engine(self.config)
         self.assertTrue(engine.state["pending"])
         self.assertEqual(engine.state["reminders"], 1)
+        self.assertEqual(engine.state["idle_attempts"], 0)
         self.assertEqual(engine.state["working_reminders"], 0)
 
     def test_reminder_is_one_message_and_conditional_send(self):
@@ -275,19 +276,37 @@ class FileTests(unittest.TestCase):
         for now in range(100, 300, 10):
             restarted.step(snapshot, now, lambda _: self.fail("duplicate send"))
 
-    def test_only_orchestrator_activity_rearms_and_reminders_are_bounded(self):
+    def test_new_idle_episode_rearms_spent_reminder_budget(self):
         self.raw.update(idle_seconds=20, cooldown_seconds=20, max_reminders=1)
         self.config_path.write_text(json.dumps(self.raw))
         engine = w.Engine(w.Config.load(self.config_path))
         sends = []
         idle = {"t1": "idle", "t2": "idle"}
+        def send(message):
+            sends.append(message)
+            return {"turn": len(sends)}
         for now in [0, 10, 20, 30, 40]:
-            engine.step(idle, now, lambda m: (sends.append(m), {"turn": 1})[1])
+            engine.step(idle, now, send)
         self.assertEqual(len(sends), 1)
-        engine.step({"t1": "working", "t2": "idle"}, 50, sends.append)
-        for now in [60, 70, 80]:
-            engine.step(idle, now, sends.append)
-        self.assertEqual(len(sends), 1)
+        engine.step({"t1": "working", "t2": "idle"}, 50, send)
+        engine.step({"t1": "changed", "t2": "idle"}, 60, send)
+        for now in range(70, 971, 10):
+            engine.step(idle, now, send)
+        self.assertEqual(len(sends), 2)
+        self.assertIn("Message ID: run-1.watchdog.2", sends[1])
+
+    def test_idle_reminder_retries_after_definite_preflight_rejection(self):
+        cfg = w.dataclasses.replace(self.config, idle_seconds=20, cooldown_seconds=30)
+        engine = w.Engine(cfg)
+        idle = {"t1": "idle", "t2": "idle"}
+        with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("status changed"), {"turn": 1}]) as send:
+            engine.step(idle, 0, send)
+            engine.step(idle, 10, send)
+            with self.assertRaises(w.DeliveryNotAttempted):
+                engine.step(idle, 20, send)
+            for now in [30, 40, 50]:
+                engine.step(idle, now, send)
+            self.assertEqual(send.call_count, 2)
 
     def test_completion_decision_stops_watchdog_while_orchestrator_is_working(self):
         engine = w.Engine(self.config)

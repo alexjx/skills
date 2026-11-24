@@ -372,9 +372,12 @@ class Engine:
                 or self.state["reminders"] >= self.cfg.max_reminders):
             return "monitoring"
         number = self.state["reminders"] + 1
-        body = (f"Reconcile the checklist at {self.cfg.plan} with worker reports already received. "
-                "Continue eligible work. If the job is complete or requires human intervention, "
-                "stop the watchdog with its complete or block command.")
+        workers = ", ".join(sorted(ident for ident in snapshot if ident != self.cfg.orchestrator)) or "none"
+        body = (f"Monitored workers at the idle check: {workers}.\n\n"
+                f"Before dispatching more work or making a final job decision, reconcile every worker "
+                f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
+                "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
+                "handoffs pending. Follow Reconcile an idle job in the herdr-orchestrator skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         self.state.update(pending=True, reminders=number, last_sent_wall=time.time(), outcome="monitoring")
         self.save()

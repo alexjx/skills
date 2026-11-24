@@ -423,15 +423,19 @@ class FileTests(unittest.TestCase):
                 client.snapshot("t9")
 
 
-    def test_mixed_done_idle_reaches_reminder_threshold(self):
+    def test_mixed_done_idle_reminder_lists_all_observed_workers(self):
         engine = w.Engine(self.config)
         sent = []
         def send(message):
             sent.append(message)
             return {"turn": 1}
+        snapshot = {"t1": "done", "t3": "done", "t2": "idle"}
         for now in range(0, 61, 10):
-            engine.step({"t1": "done", "t2": "idle"}, now, send)
+            engine.step(snapshot, now, send)
         self.assertEqual(len(sent), 1)
+        self.assertIn("Monitored workers at the idle check: t2, t3.\n", sent[0])
+        self.assertIn("reconcile every worker", sent[0])
+        self.assertIn(str(self.config.plan), sent[0])
 
     def test_done_send_rechecks_target_without_force(self):
         client = w.HC(self.config)

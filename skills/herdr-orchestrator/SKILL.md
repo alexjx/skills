@@ -81,6 +81,14 @@ When the next action depends on an assignment, answer, or handoff, yield the tur
 
 Use reports for handoff decisions. A runtime lifecycle or delivery-failure notification can trigger targeted technical diagnosis. Perform the [identity and directory check](references/local-agents.md#verify-locality-before-delivery) for each actual dispatch or retry.
 
-- On `WATCHDOG_RECONCILE`, reconcile the checklist with reports already received. Continue eligible work, wait for pending messages, or stop the watchdog after making a final job decision.
+- On `WATCHDOG_RECONCILE`, [reconcile every worker](#reconcile-an-idle-job) before continuing the job.
 - On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling workers and rely on incoming `hc` notification messages for results and blockers. Re-read this skill, keep implementation with the assigned workers, and yield the turn when the next action depends on a report.
 - On `WATCHDOG_WORKER_ERROR`, inspect the named worker with the supplied `hc read` command. Match the worker to its current assignment and keep the checklist item pending. For a recoverable failure such as a transient API error, preserve completed work and send the worker a continuation from its last verified checkpoint. If that route is unavailable, follow the agreed reassignment or blocker process.
+
+### Reconcile an idle job
+
+Before dispatching more work or making a final job decision, account for every worker named in the reminder or recorded in the job plan. Match each worker's outstanding assignments against received outcome messages, checkpoints, and artifacts. Update the plan with verified outcomes, pending handoffs, or blockers. Account for workers with no outstanding assignments too.
+
+An `idle` or `done` status alone leaves the assignment unverified. When a report is missing, check the available checkpoint and artifacts. If needed, inspect the specific worker's terminal once with `hc read` to diagnose the missing handoff and request the missing evidence. Resolve prior write ownership and uncertain delivery before replaying or reassigning an assignment.
+
+Finish the full worker reconciliation before starting the next phase or dispatching a new slice. Keep unresolved handoffs and their dependent work pending. Then use the checklist to resume eligible work, yield until a needed report arrives, or record the final job decision.

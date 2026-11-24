@@ -2,7 +2,7 @@
 
 The orchestrator MUST configure, launch, supervise, and stop one watchdog for the job. The watchdog polls agent status and notifies the orchestrator when a worker reports an error, the team is inactive, or the orchestrator has been working for too long.
 
-Job means the overall user goal, not an individual worker assignment. Reuse the same watchdog, run ID, label, and checklist across all tasks and phases. Signal completion only when the entire goal is verified complete. A new task does not require a new watchdog or run ID.
+Use one watchdog across the job's tasks and phases. Its reminders put `run_id` in `Job/item`. Record that ID in the plan to match reminders to the job. Signal completion when the entire goal is verified.
 
 Requires local POSIX execution, `hc`, `uv`, standard-library Python, and shared files. Missing prerequisites block dispatch.
 
@@ -10,8 +10,8 @@ Requires local POSIX execution, `hc`, `uv`, standard-library Python, and shared 
 
 Before dispatching any work, including planning:
 
-- Read `hc --skill` and follow [local agent routing](local-agents.md). Verify your own terminal address and `foreground.cwd` with `hc get --json`, and obtain `core.id` from `hc server status --json`.
-- Create the job checklist and `.agents/tasks/<job-id>/`. Choose a unique run ID and absolute config/state/completion paths.
+- Read `hc --skill` and follow [local agent routing](local-agents.md). Record the project's directory prefix and `core.id`. Verify the recorded orchestrator terminal is live on that core and its `foreground.cwd` is within the prefix.
+- Create the job checklist and `.agents/tasks/<job-id>/`. For a new watchdog configuration, choose a unique run ID and distinct absolute config, state, and decision paths.
 - Label yourself and known workers: `hc label <address> watchdog-job=<run-id>`. Label new workers before assigning work. They join monitoring automatically.
 - Write the config below and launch one watchdog. Record its terminal address and config path in the job plan. Never put the watchdog in `agents`.
 - Check `hc get --json <watchdog>` and `hc read <watchdog>`. Require a live process within the same [directory scope](local-agents.md#verify-locality-before-delivery), `started` then `agents` log events, known statuses for required agents, and no errors before dispatch. The watchdog itself has no agent status.
@@ -27,33 +27,29 @@ Save as `.agents/tasks/<job-id>/watchdog.json`, replacing example identities and
   "run_id": "job-42-run-1",
   "core_id": "<core.id from hc server status>",
   "orchestrator": "t58",
-  "agents": ["t58", "t13"],
+  "agents": ["t58"],
   "label": "watchdog-job=job-42-run-1",
+  "cwd_prefix": "/project",
   "plan": "/project/.agents/plans/job-42.md",
   "completion": "/project/.agents/tasks/job-42/complete.json",
-  "state": "/project/.agents/tasks/job-42/watchdog-state.json",
-  "poll_seconds": 10,
-  "idle_seconds": 60,
-  "orchestrator_working_seconds": 1800,
-  "cooldown_seconds": 300,
-  "command_timeout": 75,
-  "max_reminders": 3,
-  "max_runtime_seconds": 86400
+  "state": "/project/.agents/tasks/job-42/watchdog-state.json"
 }
 ```
 
-`agents` lists required terminals, including orchestrator. Initially it may contain only orchestrator. Other labelled workers are discovered automatically. Missing/exited agents prevent all-idle detection. Replacing required agents or changing config/core binding requires stopping the old watchdog and using a fresh state path.
+Keep the orchestrator in `agents` and use the job label for replaceable workers. The watchdog discovers labelled workers, including exited ones. To release a reconciled worker, verify its label matches this run and remove it with `hc label <worker> watchdog-job=`. For a terminal listed in `agents`, update the watchdog configuration before removing it from the job.
 
-Omit `cwd_prefix` for exact current-directory matching. If the job explicitly uses a directory prefix, set `"cwd_prefix": "/absolute/project/directory"` to the same path recorded in the job plan.
+To change the configuration or core binding, stop the old watchdog and use a new run ID, label, and separate state and decision paths. Keep the job ID and plan, and apply the new label to the remaining participants.
 
-Use a fresh run ID for each new run. Config, plan, state, and decision (`completion`) must be distinct files. The decision file is initially absent. By default, the watchdog samples every 10 seconds, uses a 75-second CLI timeout, and expires after 24 hours. The idle threshold defaults to 60 seconds and must be at least twice the polling interval. Idle reminders default to a 300-second cooldown between attempts and three attempts per idle episode. The orchestrator working threshold defaults to 30 minutes and applies independently of the idle reminder budget.
+Set `cwd_prefix` to the canonical project prefix in the job plan. Jobs with existing configs that omit this field use exact current-directory matching.
+
+Keep the config, plan, state, and decision (`completion`) in distinct files. The decision file is initially absent. The watchdog samples every 10 seconds, uses a 75-second CLI timeout, and expires after 24 hours by default. The idle threshold defaults to 60 seconds and must be at least twice the polling interval. Idle attempts default to a 300-second cooldown and a limit of three per idle episode. The 30-minute orchestrator working threshold has its own timer.
 
 ## Launch and resume
 
-Use the orchestrator's live current directory for `--cwd` and substitute actual absolute paths:
+Launch the watchdog within the project prefix. Substitute the recorded orchestrator terminal ID for `--parent` and use actual absolute paths.
 
 ```sh
-hc run --bg --cwd /project --name job-42-watchdog --label watchdog-job=job-42-run-1 uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py run --config /project/.agents/tasks/job-42/watchdog.json
+hc run --bg --parent t58 --cwd /project --name job-42-watchdog --label watchdog-job=job-42-run-1 uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py run --config /project/.agents/tasks/job-42/watchdog.json
 ```
 
 The watchdog excludes its own terminal. It normally dies with its orchestrator parent. Resume by checking the recorded terminal. After failure or expiry, rerun with the same config and state. Both timers restart from fresh observations and reminder history persists. After the required human input arrives for a blocked job, use `clear-block --config <path>` with the same script, then restart the watchdog with `run`. Use the normal launch command for the script.
@@ -97,4 +93,4 @@ Development check only; watchdog setup and operation do not depend on it:
 uv run --no-project skills/herdr-orchestrator/tests/integration_hc.py
 ```
 
-Uses synthetic OSC-7501 agents in a private HC_SESSION/XDG tree under `.agents/tasks/watchdog-poc/`, then cleans only its terminals/server. Checks both reminder types, current-directory restrictions, suppression of idle reminders while a worker is busy, stale or unchecked completion rejection, duplicate-instance exclusion, and successful exit.
+Uses synthetic OSC-7501 agents in a private HC_SESSION/XDG tree under `.agents/tasks/watchdog-poc/`, then cleans only its terminals and server. Checks idle and prolonged-work reminders, directory scope, duplicate instances, and completion and blocker decisions.

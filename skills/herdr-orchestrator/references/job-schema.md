@@ -6,7 +6,7 @@ Job identifies the overall user goal. Item identifies an assigned task within it
 
 ## Required information only
 
-Agents read this skill and its references; setup supplies accessible paths, not copied rules. Messages include sender/recipient identities, active roles, responsibilities, inputs, criteria, evidence, and routes. Omit internal deliberation, recipient-selection rationale, unrelated history, and generic skill instructions.
+Assignments include the worker-facing reading and reporting instructions inline every time. Messages include sender/recipient identities, active roles, responsibilities, inputs, criteria, evidence, and routes. Omit internal deliberation, recipient-selection rationale, and unrelated history.
 
 Prefer readable inline context, even long. Reference files by absolute path and section/symbol/lines, pinning revisions when needed; if a participant cannot access a path, supply the content inline. Create files only for substantial artifacts, unwieldy detail, or durable shared/recovery context. Never duplicate known context. If essential information or skill access is missing, report BLOCKED.
 
@@ -37,40 +37,34 @@ These body patterns are guidance for any type.
 
 ### Assignment
 
-State the recipient's task-specific responsibility, scope, expected output, criteria, and inputs. Include workspace and base for code. Setup also supplies skill paths, the `hc` core ID, any configured directory prefix, and orchestrator identity/address.
+State the recipient's task-specific responsibility, scope, expected output, criteria, and inputs. Include workspace and base for code. Setup also supplies the `hc` core ID, any configured directory prefix, and orchestrator identity/address.
 
-Every dispatch includes these fields inline, even when details are in files:
+Copy this template into the message body delivered by `hc send`. Replace the placeholders with the task details, accessible absolute paths, and the actual orchestrator terminal ID. Keep both full worker-facing instructions in the outgoing text, including on follow-ups and resumed assignments.
 
 ```text
 Assigned agent: <Agent ID> | <address> | <role>
 Return to: <orchestrator Agent ID> | <address> | orchestrator
-Send report: hc send <orchestrator terminal ID> '<completion or blocker message>'
+Read first: Before doing the task, open and read <absolute path to herdr-orchestrator/SKILL.md> and its references, plus <absolute paths to any required task skills>. Run hc --skill and read its output. If required reading is unavailable, send a BLOCKED report naming the missing source.
 Action: <what the assigned worker must do>
 Job plan: <absolute path to the job plan and checklist>
+Send report: When the task is complete or blocked, run hc send <orchestrator terminal ID> '<your actual completion or BLOCKED report>'. Include a Skills read line in the completion report. Verify locality before sending and check delivery before replying here or yielding.
 ```
 
-The assigned agent line is the worker's own identity and must be reused across messages. Only the orchestrator sends assignments; every worker responds to it. If return identity/address is missing, report BLOCKED; never guess a peer route.
+Check the exact outgoing body before sending. A fresh worker must be able to identify the skill files to open and the `hc send` command to execute from that message. If the return identity is unavailable, report `BLOCKED` with the missing input. Use the assigned agent identity consistently and [verify locality](local-agents.md#verify-locality-before-delivery) before each send.
 
-Use the actual orchestrator terminal ID in Send report. Check [directory locality](local-agents.md#verify-locality-before-delivery) before each send.
-
-For a job with worker t13 and orchestrator t58, include:
-
-```text
-Return to: t58 | t58 | orchestrator
-Send report: hc send t58 '<completion or blocker message>'
-```
-
-The worker must execute the send command with its actual report before ending the assignment. Use safe shell quoting for the report text. A report file can be linked in the message, but saving it or printing a final answer does not send it. These delivery fields belong only in orchestrator dispatches, not in worker outcome bodies.
+Use safe shell quoting for the actual report text. The worker may link an artifact or report file in the message.
 
 ### Worker outcome
 
-Address the orchestrator with accomplishment, artifacts or exact base/head, checks, findings, and limitations. Reviews include the decision and evidence. Omit next action, completion route, onward recipients, dispatch requests, and suggested jobs. Findings may describe defects and violated criteria but never assign corrections.
+Address the orchestrator with accomplishment, artifacts or exact base/head, checks, findings, and limitations. Include a `Skills read` line naming the required skills actually read and `hc --skill`. Reviews include the decision and evidence. Omit next action, completion route, onward recipients, dispatch requests, and suggested jobs. Findings may describe defects and violated criteria but never assign corrections.
 
 Example body:
 
 Implementation of parser-fix is complete.
 
 Candidate: <full base SHA>..<full head SHA>
+
+Skills read: herdr-orchestrator, hc --skill.
 
 Checks:
 
@@ -85,11 +79,11 @@ Example: “As reviewer for parser-fix, I need the acceptance criteria for candi
 
 ## Handoff rules
 
-Each worker sends one completion report, with an appropriate type, directly to the orchestrator after every assigned task/phase and before ending it. A local answer or saved artifact is insufficient. Failed delivery leaves the handoff pending. Use `hc` recovery or report BLOCKED. Do not send peer handoffs, duplicate reports, or pending-work reminders. The orchestrator reconciles the checklist and dispatches subsequent work.
+Each worker sends one completion or blocker report directly to the orchestrator before ending its assignment. The orchestrator uses the received report, including the `Skills read` line, to reconcile the checklist. If the report is missing, recover the handoff. If reading confirmation is missing, request that evidence before advancing the dependent phase.
 
 Completion includes executing `hc send` and inspecting its delivery result. Do not mark the handoff delivered from prepared text, a saved file, an attempted command, or worker idle/done status alone. If delivery fails or is uncertain, inspect delivery with `hc` and recheck locality before retrying the same message ID. If reporting itself is unavailable, surface that blocker in the current session and keep delivery pending. No acknowledgement from the orchestrator is required.
 
-No acknowledgements, readiness, progress, receipt, or status-only acceptance messages in either direction. Begin silently; always send required outcomes. All exchanges are orchestrator → worker or worker → orchestrator. Worker-to-worker messages and worker-dispatched subagents are forbidden. Only the orchestrator assigns work.
+Start the required reading without a separate acknowledgement. Send the outcome at the end of the assignment. All exchanges are orchestrator → worker or worker → orchestrator. Only the orchestrator assigns work. Use the existing report for evidence and keep delivery retries tied to its message ID.
 
 When a verified caller holds both duties in the role map, transition locally. If endpoints remain ambiguous, keep the handoff pending and follow [caller verification](local-agents.md#distinguish-caller-from-recipient).
 

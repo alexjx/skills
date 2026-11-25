@@ -60,7 +60,7 @@ Only the orchestrator assigns work. Workers send one outcome or blocker to the o
 
 1. **Record and send.** Record the assignment ID, owner, inputs, and expected result in the plan and set the [worker's active assignment](workers.md#track-work-per-worker). Retain the message, [verify locality](local-agents.md#verify-locality-before-delivery), send, and check delivery.
 2. **Verify and close.** Match sender, job/item, and `In response to`. Verify the result version, checks, and `Skills read`. Record the report once. Resolve handoff and write ownership before clearing the active assignment. Leave blocked work unchecked and missing or uncertain reports pending.
-3. **Continue.** Request missing evidence before dependent work. Give any follow-up a new message ID and cite the outcome or decision it follows.
+3. **Continue.** [Dispatch ready work](../SKILL.md#dispatch-ready-work) after the handoff. Request missing evidence before dependent work. Give any follow-up a new message ID and cite the outcome or decision it follows.
 
 Inspect failed or uncertain delivery before retrying the same message ID and content. If the route is unavailable, surface the blocker in the current session and keep the handoff pending.
 

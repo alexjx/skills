@@ -51,7 +51,7 @@ After failure or expiry, restart with the same config and state. Timers restart 
 
 ## Stop on completion or a human blocker
 
-For success, verify the work, check every required plan item, then run:
+For job success, verify the final result, check every required plan item, and resolve all active assignments before running:
 
 ```sh
 uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py complete --config /project/.agents/tasks/job-42/watchdog.json --evidence 'Final commit <SHA>; required checks passed'
@@ -59,7 +59,7 @@ uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py complete -
 
 Keep the completed plan intact. The decision records its hash.
 
-For a human blocker, record the pending work and the input needed in the plan, then run:
+When human input is the only way to advance the job, record the pending work and input needed, then run:
 
 ```sh
 uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py block --config /project/.agents/tasks/job-42/watchdog.json --evidence 'User must approve access to the deployment account'

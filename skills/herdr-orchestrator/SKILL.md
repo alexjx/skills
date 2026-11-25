@@ -13,29 +13,33 @@ Run `hc --skill` and follow [local agent routing](references/local-agents.md). R
 
 Use available agents, [role definitions](references/job-schema.md#role-execution), and [worker slots](references/workers.md#approve-worker-slots) to define responsibilities, scope, dependencies, handoffs, evidence, escalation, and final acceptance. Confirm outstanding choices, including launch and reset permissions. Reconfirm only material changes.
 
-For coding jobs, default to planning and design → implementation → review → integration. Confirm a design owner before coding. The orchestrator performs planning, review, and integration locally when those roles have no separate owner.
+For each coding slice, default to planning and design → implementation → review → integration. Confirm a design owner before coding. The orchestrator performs planning, review, and integration locally when those roles have no separate owner.
 
 Record the agreement, routes, and checklist in one in-tree job plan. On resume, [reconcile messages and artifacts](references/job-schema.md#tracking-and-recovery). Rebuild a missing plan from confirmed decisions and evidence.
 
 ## Completion checklist
 
-Before dispatch, list tasks and acceptance steps as `- [ ]`. Update them from the planner's tasks and dependencies before implementation. Include required review, integration, and verification. Add corrections, mark `- [x]` when evidence meets the criteria, and reopen invalidated items. Record user-authorized scope removals separately.
-
-After each result, update the checklist and act on the next eligible item. Finish when every required item has verified evidence. Leave human-blocked items unchecked and report the input needed.
+Before dispatch, list independently assignable slices, their dependencies, and acceptance steps as `- [ ]`. Update them from the planner's work. Include required review, integration, and final verification. Add corrections, mark `- [x]` when evidence meets the criteria, and reopen invalidated items. Record user-authorized scope removals separately.
 
 ## Run the agreed job
 
-1. **Start and verify one [watchdog](references/watchdog.md#orchestrator-setup)** before any dispatch, including planning. Reuse it on resume and [stop it](references/watchdog.md#stop-on-completion-or-a-human-blocker) on completion, cancellation, or a human blocker.
-2. **Prepare the worker.** Use an [approved panel](references/workers.md#approve-worker-slots), check its [worker record](references/workers.md#track-work-per-worker), and [verify fresh context](references/workers.md#reuse-or-reset-context) for unrelated work.
-3. **Dispatch and report.** Use the [assignment template](references/job-schema.md#assignment) and follow the [handoff rules](references/job-schema.md#handoff-rules). Include the required reading and ready-to-run reply command. Roles sharing a verified address transition locally.
-4. **Review the exact candidate.** If you own review, inspect it yourself, run the checks needed for judgment, and record the decision and evidence. Send `REVIEW_REQUEST` only to a separate, assigned reviewer. Route corrections to the artifact owner. Pass approved candidates to integration.
-5. **Verify and deliver.** The completion owner verifies the result. The orchestrator checks the plan and delivers it. Publishing and merging require user authorization.
+1. **Start and verify one [watchdog](references/watchdog.md#orchestrator-setup)** before any dispatch, including planning. Reuse it on resume.
+2. **[Dispatch ready work](#dispatch-ready-work).** Revisit this step after each handoff or local milestone.
+3. **Review the exact candidate.** If you own review, inspect it yourself, run the checks needed for judgment, and record the decision and evidence. Send `REVIEW_REQUEST` only to a separate, assigned reviewer. Route corrections to the artifact owner. Pass approved candidates to integration.
+4. **Integrate and continue.** The integration owner integrates approved candidates one at a time. Record the integrated revision and evidence for that slice, then immediately [dispatch ready work](#dispatch-ready-work) again. Other independent slices can proceed during review and integration.
+5. **Verify and deliver the job.** Have the assigned owner run final verification. Deliver only after every required item has verified evidence and all active assignments are resolved. Publishing and merging require user authorization. [Stop the watchdog](references/watchdog.md#stop-on-completion-or-a-human-blocker) on verified job completion, cancellation, or when human input is the only way forward.
 
 Use the [progress and repetition rules](references/job-schema.md#progress-and-repetition) when review or execution stalls.
 
+### Dispatch ready work
+
+At job start and after each report, local milestone, or recovery, update the checklist and worker records. Identify all pending work with verified prerequisites. Assign independent items across available approved slots as roles, write scopes, and concurrency limits permit. Refill freed slots and start newly unblocked work in the same turn.
+
+Reuse an eligible panel or launch an [approved slot](references/workers.md#approve-worker-slots). Check its [worker record](references/workers.md#track-work-per-worker) and [verify fresh context](references/workers.md#reuse-or-reset-context) for unrelated work. Use the [assignment template](references/job-schema.md#assignment) and [handoff rules](references/job-schema.md#handoff-rules). Roles sharing a verified address transition locally.
+
 ## Wait for messages
 
-When eligible workers are busy and approved slots are full, leave slices pending and continue your assigned duties. If the next action depends on a message, yield the turn and resume on the notification. The watchdog alone polls status. Do not use `hc wait` or routine pings. Diagnose specific lifecycle or delivery failures. Confirm reassignment or report a blocker if an item lacks an owner.
+Dispatch ready work and perform your eligible local duties before yielding. When further progress depends on a message, keep the job and watchdog open and resume on the notification. The watchdog alone polls status. Do not use `hc wait` or routine pings. Diagnose specific lifecycle or delivery failures. Confirm reassignment if an item lacks an owner. If only human input can advance the job, leave blocked items unchecked and report the input needed.
 
 - On `WATCHDOG_RECONCILE`, [reconcile every worker](#reconcile-an-idle-job) before continuing the job.
 - On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling workers and rely on incoming `hc` notification messages for results and blockers. Re-read this skill, keep implementation with the assigned workers, and yield the turn when the next action depends on a report.

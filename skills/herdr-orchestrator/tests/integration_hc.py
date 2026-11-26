@@ -42,8 +42,9 @@ def hc(*args, timeout=20):
     return json.loads(command(["hc", *args], timeout))
 
 
-def launch(name, argv, label=None, cwd=SCRATCH):
-    args = ["run", "--bg", "--no-parent", "--no-notify", "--name", name, "--cwd", str(cwd)]
+def launch(name, argv, label=None, cwd=SCRATCH, *, parent=None):
+    args = ["run", "--bg", "--no-notify", "--name", name, "--cwd", str(cwd)]
+    args += ["--no-parent"] if parent is None else ["--parent", parent, "--outlive-parent"]
     if label:
         args += ["--label", label]
     result = hc(*args, *argv)
@@ -145,6 +146,7 @@ def run():
     assert state["outcome"] == "complete" and state["reminders"] == 1
     log = command(["hc", "read", "--lines", "100", watcher])
     (SCRATCH / "watchdog.log").write_text(log)
+    hc("label", watcher, "watchdog-job=")
     Path(cfg["completion"]).unlink()
     plan.write_text("- [x] Implement\n- [ ] Verify human decision\n")
     controls[0].write_text("blocked")
@@ -167,13 +169,33 @@ def run():
                    "state": str(SCRATCH / "working-state.json")}
     working_config = SCRATCH / "working-config.json"
     working_config.write_text(json.dumps(working_cfg))
+    working_start = len(received.read_bytes())
     working_watcher = launch("working-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(working_config)])
     hc("wait", agents[0], "--output", "WATCHDOG_WORKING_REMINDER_RECEIVED", "--timeout", "10")
-    assert b"WATCHDOG_ORCHESTRATOR_WORKING" in received.read_bytes(), "Reminder did not reach working orchestrator"
+    working_notice = b"Type: WATCHDOG_ORCHESTRATOR_WORKING"
+    idle_notice = b"Type: WATCHDOG_RECONCILE"
+    assert working_notice in received.read_bytes()[working_start:], "Reminder did not reach working orchestrator"
     hc("wait", working_watcher, "--timeout", "2")
     working_state = json.loads(Path(working_cfg["state"]).read_text())
     assert working_state["working_reminders"] == 1 and working_state["reminders"] == 0, working_state
+    assert hc("get", working_watcher)["state"] == "live", "Working steer must keep the watchdog running"
+    controls[0].write_text("done")
+    wait_state(agents[0], "done")
+    hc("wait", working_watcher, "--timeout", "2")
+    assert idle_notice not in received.read_bytes()[working_start:], "Working worker must still suppress reconciliation"
+    controls[1].write_text("exit")
+    hc("wait", agents[1], "--timeout", "10")
+    worker = hc("get", agents[1])
+    assert (worker["state"], worker["exit_code"]) == ("finished", 0), worker
+    hc("wait", agents[0], "--output", "WATCHDOG_REMINDER_RECEIVED", "--timeout", "10")
     (SCRATCH / "working-watchdog.log").write_text(command(["hc", "read", "--lines", "100", working_watcher]))
+    delivered = received.read_bytes()[working_start:]
+    assert delivered.count(working_notice) == 1, delivered
+    assert idle_notice in delivered, "Watchdog must reconcile after the orchestrator yields and the worker exits"
+    assert f"Exited workers: {agents[1]}.".encode() in delivered, delivered
+    assert hc("get", working_watcher)["state"] == "live", "Idle steer must keep the watchdog running"
+    working_state = json.loads(Path(working_cfg["state"]).read_text())
+    assert working_state["outcome"] == "monitoring" and working_state["reminders"] == 1, working_state
     hc("kill", working_watcher)
 
     previous_delivery = received.read_bytes()
@@ -182,8 +204,6 @@ def run():
     new_cwd.replace(orchestrator_cwd)
     controls[0].write_text("done")
     wait_state(agents[0], "done", cwd=other_directory)
-    controls[1].write_text("done")
-    wait_state(agents[1], "done")
     outside_label = label + "-outside"
     for address in agents:
         hc("label", address, outside_label)
@@ -191,21 +211,33 @@ def run():
     outside_config.write_text(json.dumps({**cfg, "run_id": cfg["run_id"] + "-outside",
                                           "label": outside_label,
                                           "state": str(SCRATCH / "outside-state.json")}))
-    watcher = launch("outside-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(outside_config)])
+    watcher = launch("outside-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(outside_config)],
+                     parent=agents[0])
     rejection = "outside the watchdog's directory scope"
     hc("wait", watcher, "--output", rejection, "--timeout", "10")
     outside_log = command(["hc", "read", "--lines", "100", watcher])
     (SCRATCH / "outside-watchdog.log").write_text(outside_log)
     assert rejection in outside_log, "Missing directory rejection"
     assert received.read_bytes() == previous_delivery, "Reminder was delivered outside the current directory"
+    controls[0].write_text("exit")
+    hc("wait", watcher, "--timeout", "10")
+    orchestrator = hc("get", agents[0])
+    assert (orchestrator["state"], orchestrator["exit_code"]) == ("finished", 0), orchestrator
+    result = hc("get", watcher)
+    assert (result["state"], result["exit_code"]) == ("finished", 2), result
+    outside_state = json.loads((SCRATCH / "outside-state.json").read_text())
+    assert outside_state["outcome"] == "orchestrator_finished", outside_state
+    (SCRATCH / "outside-watchdog.log").write_text(command(["hc", "read", "--lines", "100", watcher]))
     print(json.dumps({"result": "passed", "evidence": str(SCRATCH),
                       "checks": ["isolated core", "OSC idle states", "background launch", "self excluded",
                                  "stale signal ignored", "conditional reminder delivered", "unchecked plan rejected",
                                  "working reminder delivered once with both agents working",
+                                 "same watchdog reconciles after the orchestrator yields and the worker exits",
                                  "completion stops watchdog while orchestrator is working", "one reminder only", "working worker suppresses reminder", "duplicate instance refused", "done counts as idle", "done orchestrator receives reminder",
                                  "blocked status keeps watchdog running", "explicit human blocker stops watchdog", "recorded block clears on resume",
                                  "current directory permits delivery across different launch folders",
-                                 "current directory change prevents delivery"]}))
+                                 "current directory change prevents delivery",
+                                 "watchdog outlives its orchestrator to record the incomplete outcome"]}))
 
 
 try:

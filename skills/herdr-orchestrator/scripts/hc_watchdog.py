@@ -20,10 +20,12 @@ import threading
 import time
 
 QUIET_STATES = {"idle", "done"}
+INACTIVE_STATES = QUIET_STATES | {"finished"}
 WORKING_STATES = {"working"}
 NOTIFIABLE_STATES = QUIET_STATES | WORKING_STATES
 TERMINAL_ID = re.compile(r"t[0-9a-z]+")
-DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
+DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
+PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 
 
 class DeliveryNotAttempted(RuntimeError):
@@ -118,12 +120,12 @@ class Config:
             raise ValueError("max_runtime_seconds is shorter than idle_seconds")
         return cfg
 
-    def fingerprint(self):
+    def fingerprint(self, *, omit_working_threshold=False):
         raw = dataclasses.asdict(self)
         if self.cwd_prefix is None:
             del raw["cwd_prefix"]  # Preserve state for configs that predate this option.
-        if self.orchestrator_working_seconds == DEFAULT_ORCHESTRATOR_WORKING_SECONDS:
-            del raw["orchestrator_working_seconds"]  # Resume existing jobs with the new default.
+        if omit_working_threshold:
+            del raw["orchestrator_working_seconds"]
         return hashlib.sha256(json.dumps(raw, default=str, sort_keys=True).encode()).hexdigest()
 
 
@@ -200,8 +202,15 @@ def load_state(cfg):
     if not cfg.state.exists():
         return initial
     data = json.loads(cfg.state.read_text())
-    if not isinstance(data, dict) or any(data.get(k) != initial[k] for k in ["version", "config", "binding"]):
+    fingerprints = [initial["config"]]
+    # Older state omitted the working threshold when it was the 30-minute default.
+    if cfg.orchestrator_working_seconds in {DEFAULT_ORCHESTRATOR_WORKING_SECONDS,
+                                           PREVIOUS_ORCHESTRATOR_WORKING_SECONDS}:
+        fingerprints.append(cfg.fingerprint(omit_working_threshold=True))
+    if (not isinstance(data, dict) or data.get("config") not in fingerprints
+            or any(data.get(k) != initial[k] for k in ["version", "binding"])):
         raise ValueError("State belongs to a different config or hc session; use a new state file")
+    data["config"] = initial["config"]
     data.setdefault("idle_attempts", 0)
     data.setdefault("working_reminder_attempted", False)
     data.setdefault("working_reminders", 0)
@@ -251,7 +260,8 @@ class HC:
                                 timeout=self.cfg.command_timeout, check=False)
         if result.returncode:
             detail = f"hc {args[0]} failed ({result.returncode}): {result.stderr.strip()[:1000]}"
-            if args[0] == "send" and result.returncode == 10:  # Status condition failed before delivery.
+            if args[0] == "send" and result.returncode in {3, 9, 10, 11}:
+                # herdr-core rejects missing, blocked, mismatched, and finished targets before typing.
                 raise DeliveryNotAttempted(detail)
             raise RuntimeError(detail)
         return json.loads(result.stdout)
@@ -276,12 +286,16 @@ class HC:
                 continue
             if ident in snapshot:
                 raise ValueError("Duplicate hc terminal ID")
+            if entry.get("state") != "live":
+                self.versions.pop(ident, None)
+                snapshot[ident] = "finished" if entry.get("state") == "finished" else None
+                continue
             status = entry.get("status")
             word = status.get("state") if isinstance(status, dict) else status if isinstance(status, str) else None
             version = (entry.get("created_ms"), entry.get("turn"), entry.get("status_ms"))
             changed = ident in self.versions and self.versions[ident] != version
             self.versions[ident] = version
-            snapshot[ident] = ("changed" if changed and word in QUIET_STATES else word) if entry.get("state") == "live" else "finished"
+            snapshot[ident] = "changed" if changed and word in QUIET_STATES else word
         for ident in self.cfg.agents:
             snapshot.setdefault(ident, "missing")
         return snapshot
@@ -333,7 +347,7 @@ class Engine:
         self.cfg = cfg
         self.state = load_state(cfg)
         self.state["outcome"] = "monitoring"
-        self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, QUIET_STATES)
+        self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, INACTIVE_STATES)
         self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, WORKING_STATES)
         # A restart never restores a partially observed interval.
         self.cooldown_until = None
@@ -353,15 +367,23 @@ class Engine:
     def step(self, snapshot, now, send):
         if outcome := self.finish_if_decided():
             return outcome
+        orchestrator_status = snapshot.get(self.cfg.orchestrator)
+        if orchestrator_status == "finished":
+            self.state["outcome"] = "orchestrator_finished"
+            self.save()
+            emit("orchestrator_finished", orchestrator=self.cfg.orchestrator, run_id=self.cfg.run_id,
+                 reason="orchestrator terminal exited before a job decision")
+            return "orchestrator_finished"
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
-        orchestrator_status = snapshot.get(self.cfg.orchestrator)
-        resumed = self.state["pending"] and orchestrator_status == "working"
-        if resumed or (self.state["idle_attempts"] and "working" in snapshot.values()):
+        resumed = self.state["pending"] and orchestrator_status in {"working", "changed"}
+        budget_reset = self.state["idle_attempts"] and "working" in snapshot.values()
+        if budget_reset:
             self.state["idle_attempts"] = 0
-            if resumed:
-                self.state["pending"] = False
+        if resumed:
+            self.state["pending"] = False
+        if resumed or budget_reset:
             self.save()
         if resumed:
             emit("orchestrator_resumed")
@@ -394,11 +416,14 @@ class Engine:
             return "monitoring"
         number = self.state["reminders"] + 1
         workers = ", ".join(sorted(ident for ident in snapshot if ident != self.cfg.orchestrator)) or "none"
-        body = (f"Monitored workers at the idle check: {workers}.\n\n"
+        exited = ", ".join(sorted(ident for ident, state in snapshot.items() if state == "finished")) or "none"
+        body = (f"Monitored workers at the idle check: {workers}.\n"
+                f"Exited workers: {exited}.\n\n"
                 f"Before dispatching more work or making a final job decision, reconcile every worker "
                 f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
-                "handoffs pending. Follow Reconcile an idle job in the herdr-orchestrator skill.")
+                "handoffs pending. Dispatch any remaining ready work. If the job is complete, verify it "
+                "and record the decision. Follow Reconcile an idle job in the herdr-orchestrator skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         self.state.update(pending=True, reminders=number, idle_attempts=self.state["idle_attempts"] + 1,
                           last_sent_wall=time.time(), outcome="monitoring")
@@ -406,11 +431,14 @@ class Engine:
         self.cooldown_until = now + self.cfg.cooldown_seconds
         self.idle_gate.reset()
         try:
-            return self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
+            outcome = self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
         except DeliveryNotAttempted:
             self.state["pending"] = False
             self.save()
             raise
+        self.state["pending"] = False
+        self.save()
+        return outcome
 
     def notify_worker_errors(self, snapshot, send):
         alerted = self.state["worker_error_alerted"]
@@ -446,14 +474,22 @@ class Engine:
         self.state.update(working_reminder_attempted=True, working_reminders=number)
         self.save()
         skill = Path(__file__).resolve().parents[1] / "SKILL.md"
-        body = ("Stop polling worker status, terminals, or logs. Rely on incoming hc notification messages "
-                "for worker results and blockers. If the next action depends on a report, yield this turn "
-                "and resume when the notification arrives.\n\n"
+        body = ("Stop polling worker status, terminals, or logs. Hand off implementation and debugging "
+                f"to the assigned workers using the job plan at {self.cfg.plan} and your latest checkpoints. "
+                "Dispatch ready work before yielding. If all workers are inactive, reconcile their reports "
+                "and unfinished assignments so you can dispatch or verify completion. Rely on incoming hc "
+                "notification messages for worker results and blockers. Yield when the next action depends "
+                "on a report.\n\n"
                 f"The watchdog has observed the orchestrator working for at least "
                 f"{self.cfg.orchestrator_working_seconds:g} seconds. Re-read {skill}, especially "
-                "Wait for messages, and leave implementation with the assigned workers.")
-        return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Return to orchestration",
-                                  number, body, channel=".working", statuses=WORKING_STATES)
+                "Dispatch ready work and Wait for messages.")
+        try:
+            return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Delegate ready work",
+                                      number, body, channel=".working", statuses=WORKING_STATES)
+        except DeliveryNotAttempted:
+            self.state.update(working_reminder_attempted=False, working_reminders=number - 1)
+            self.save()
+            raise
 
     def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
         message_id = f"{self.cfg.run_id}.watchdog{channel}.{number}"
@@ -503,8 +539,10 @@ def run(cfg):
                 outcome = engine.step(snapshot, time.monotonic(), client.send)
                 if outcome == "complete":
                     return 0
-                if outcome == "blocked":
+                if outcome in {"blocked", "orchestrator_finished"}:
                     return 2
+            except DeliveryNotAttempted as exc:
+                emit("observation_or_delivery_error", detail=str(exc))
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 engine.idle_gate.reset()
                 engine.working_gate.reset()

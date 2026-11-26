@@ -138,6 +138,10 @@ class FileTests(unittest.TestCase):
         self.assertEqual(engine.state["reminders"], 1)
         self.assertEqual(engine.state["idle_attempts"], 0)
         self.assertEqual(engine.state["working_reminders"], 0)
+        self.assertEqual(engine.working_gate.duration, 600)
+
+        explicit = w.dataclasses.replace(self.config, orchestrator_working_seconds=1800)
+        self.assertEqual(w.Engine(explicit).working_gate.duration, 1800)
 
     def test_reminder_is_one_message_and_conditional_send(self):
         client = w.HC(self.config)
@@ -181,19 +185,21 @@ class FileTests(unittest.TestCase):
                         client.send("steer", statuses=w.WORKING_STATES)
                     self.assertEqual(call.call_count, 3)
 
-    def test_working_reminder_after_thirty_minutes_even_with_busy_worker(self):
+    def test_working_reminder_after_ten_minutes_even_with_busy_worker(self):
         engine = w.Engine(self.config)
         active = {"t1": "working", "t2": "working"}
-        for now in range(0, 1800, 10):
+        for now in range(0, 600, 10):
             engine.step(active, now, lambda *_args, **_kwargs: self.fail("sent before threshold"))
         with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
-            engine.step(active, 1800, send)
-            engine.step(active, 1810, send)
+            engine.step(active, 600, send)
+            engine.step(active, 610, send)
         send.assert_called_once()
         message = send.call_args.args[0]
         self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", message)
         self.assertIn("Stop polling worker status, terminals, or logs.", message)
         self.assertIn("Rely on incoming hc notification messages", message)
+        self.assertIn("Hand off", message)
+        self.assertIn("Dispatch ready work before yielding", message)
         self.assertIn("Re-read", message)
         self.assertNotIn("hc wait", message)
         self.assertEqual(send.call_args.kwargs, {"statuses": w.WORKING_STATES})
@@ -240,6 +246,35 @@ class FileTests(unittest.TestCase):
             for now in [80, 90, 100]:
                 restarted.step(active, now, send)
             send.assert_not_called()
+
+    def test_working_steer_then_idle_reconciliation(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
+        engine = w.Engine(cfg)
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            for now in [0, 10, 20]:
+                engine.step({"t1": "working", "t2": "finished"}, now, send)
+            for now in range(30, 90, 10):
+                self.assertEqual(engine.step({"t1": "done", "t2": "finished"}, now, send), "monitoring")
+            send.assert_called_once()
+            self.assertEqual(engine.step({"t1": "done", "t2": "finished"}, 90, send), "sent")
+        working, reconcile = (call.args[0] for call in send.call_args_list)
+        self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", working)
+        self.assertIn("WATCHDOG_RECONCILE", reconcile)
+        self.assertIn("Exited workers: t2", reconcile)
+        self.assertEqual(engine.state["outcome"], "monitoring")
+
+    def test_working_steer_retries_a_definite_rejection(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
+        engine = w.Engine(cfg)
+        active = {"t1": "working", "t2": "working"}
+        with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("status changed"), {"turn": 1}]) as send:
+            engine.step(active, 0, send)
+            engine.step(active, 10, send)
+            with self.assertRaises(w.DeliveryNotAttempted):
+                engine.step(active, 20, send)
+            engine.step(active, 30, send)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
 
     def test_reminder_prefix_uses_directory_components_for_both_endpoints(self):
         prefix = self.root / "project"
@@ -356,6 +391,23 @@ class FileTests(unittest.TestCase):
         engine.state["pending"] = True
         engine.step({"t1": "idle", "t2": "working"}, 0, lambda _: self.fail())
         self.assertTrue(engine.state["pending"])
+
+    def test_pending_delivery_rearms_on_orchestrator_activity_between_polls(self):
+        engine = w.Engine(self.config)
+        engine.state["pending"] = True
+        engine.step({"t1": "changed", "t2": "idle"}, 0, lambda _: self.fail())
+        self.assertFalse(engine.state["pending"])
+
+    def test_returned_idle_reminders_keep_watching_up_to_attempt_limit(self):
+        cfg = w.dataclasses.replace(self.config, idle_seconds=20, cooldown_seconds=30, max_reminders=2)
+        engine = w.Engine(cfg)
+        idle = {"t1": "idle", "t2": "finished"}
+        with patch.object(w.HC, "send", return_value={"turn": 1, "started": False}) as send:
+            for now in range(0, 111, 10):
+                engine.step(idle, now, send)
+            self.assertEqual(send.call_count, 2)
+        self.assertFalse(engine.state["pending"])
+        self.assertEqual(engine.state["outcome"], "monitoring")
 
     def test_corrupt_state_is_fatal_not_a_fresh_start(self):
         self.config.state.write_text("{")
@@ -477,6 +529,18 @@ class FileTests(unittest.TestCase):
             self.assertEqual(engine.step({"t1": "blocked", "t2": "done"}, now,
                                          lambda _: self.fail("must not send")), "monitoring")
         self.assertEqual(engine.state["outcome"], "monitoring")
+
+    def test_run_exits_incomplete_if_orchestrator_terminal_finished(self):
+        with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                patch.object(w.signal, "signal"), \
+                patch.object(w.HC, "snapshot", return_value={"t1": "finished", "t2": "finished"}), \
+                patch.object(w.HC, "send") as send, \
+                patch.object(w.threading.Event, "wait", side_effect=AssertionError("must exit")) as wait:
+            self.assertEqual(w.run(self.config), 2)
+        send.assert_not_called()
+        wait.assert_not_called()
+        self.assertEqual(w.load_state(self.config)["outcome"], "orchestrator_finished")
+        self.assertIsNone(w.read_decision(self.config))
 
     def test_explicit_block_decision_accepts_unchecked_plan(self):
         self.plan.write_text("- [ ] Pending human decision\n")

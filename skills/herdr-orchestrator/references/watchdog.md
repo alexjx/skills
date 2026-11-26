@@ -31,23 +31,25 @@ Save as `.agents/tasks/<job-id>/watchdog.json`, replacing example identities and
 }
 ```
 
-Keep the orchestrator in `agents` and the watchdog out. Use the label for replaceable workers, including exited workers awaiting reconciliation. After reconciling a worker, verify its label and remove it with `hc label <worker> watchdog-job=`. Update the config first if the worker is listed in `agents`.
+Keep the orchestrator in `agents` and the watchdog out. Use the label for replaceable workers. Keep exited workers' records and job label until reconciliation so `hc ls --all` can report them as `finished`. After reconciling a worker, verify its label and remove it with `hc label <worker> watchdog-job=`. Update the config first if the worker is listed in `agents`.
 
 For config or core changes, stop the old watchdog, use a new run ID, label, state, and decision, and relabel remaining participants. Keep the job ID and plan.
 
 Use the plan's canonical `cwd_prefix`. Legacy configs without it require matching live directories.
 
-Use distinct absolute paths for config, plan, state, and decision (`completion`). Start with no decision file. Defaults are 10-second samples, 60 seconds idle, 30 minutes orchestrator working, a 300-second idle retry cooldown, and three attempts per idle episode. CLI calls time out after 75 seconds and the watchdog expires after 24 hours. The idle threshold must allow at least two polling intervals.
+Use distinct absolute paths for config, plan, state, and decision (`completion`). Start with no decision file. Defaults are 10-second samples, 60 seconds idle, 10 minutes orchestrator working, a 300-second idle retry cooldown, and three attempts per idle episode. CLI calls time out after 75 seconds and the watchdog expires after 24 hours. The idle threshold must allow at least two polling intervals.
 
 ## Launch and resume
 
 Launch the watchdog within the project prefix. Substitute the recorded orchestrator terminal ID for `--parent` and use actual absolute paths.
 
 ```sh
-hc run --bg --parent t58 --cwd /project --name job-42-watchdog --label watchdog-job=job-42-run-1 uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py run --config /project/.agents/tasks/job-42/watchdog.json
+hc run --bg --parent t58 --outlive-parent --cwd /project --name job-42-watchdog uv run --no-project /skills/herdr-orchestrator/scripts/hc_watchdog.py run --config /project/.agents/tasks/job-42/watchdog.json
 ```
 
-After failure or expiry, restart with the same config and state. Timers restart from fresh observations and reminder history persists. For a resolved human blocker, run `clear-block --config <path>` first, then relaunch.
+After failure or expiry, restart with the same config and state if the orchestrator is live. Timers restart from fresh observations and reminder history persists. For a resolved human blocker, run `clear-block --config <path>` first, then relaunch. If the orchestrator exited, resume the plan from a live terminal with a new watchdog config and run ID.
+
+Reserve the job label for the orchestrator and workers. Before relaunching, remove that label from any previously labeled watchdog after verifying its recorded terminal ID.
 
 ## Stop on completion or a human blocker
 
@@ -69,9 +71,11 @@ On exit notification, confirm the state outcome. Verified completion exits 0. A 
 
 ## Behavior and recovery
 
-- `WATCHDOG_RECONCILE` fires after all monitored agents, including the orchestrator, stay `idle` or `done` for `idle_seconds`. Other states, membership changes, and detected turn changes reset the timer. Any `working` agent resets the idle attempt budget. A definite pre-delivery rejection can retry after cooldown. Accepted or uncertain sends wait for orchestrator activity before rearming.
-- `WATCHDOG_ORCHESTRATOR_WORKING` fires once per continuous `working` interval after `orchestrator_working_seconds`, regardless of worker status. The attempt persists across restarts. A known transition out of `working` rearms it.
+- `WATCHDOG_RECONCILE` fires after the live orchestrator stays `idle` or `done` and every monitored worker stays `idle`, `done`, or `finished` for `idle_seconds`. Membership changes and detected activity reset the timer. The message identifies exited workers so the orchestrator can verify their assignments. Any `working` agent resets the idle attempt budget. Returned sends and definite pre-delivery rejections leave the next reminder eligible after cooldown, within the attempt limit. Uncertain delivery waits for observed orchestrator activity before rearming.
+- `WATCHDOG_ORCHESTRATOR_WORKING` uses `hc send --if working` after `orchestrator_working_seconds`, regardless of worker status. It asks the orchestrator to hand off work and dispatch ready assignments before yielding. A definite pre-delivery rejection can retry. After a returned or uncertain send, a known transition out of `working` rearms the steer. The attempt persists across restarts.
 - `WATCHDOG_WORKER_ERROR` alerts an `idle`, `done`, or `working` orchestrator with the affected worker and a targeted `hc read` command. It runs independently of both timers. A definite pre-delivery rejection remains eligible. After an attempt, suppression persists until the worker leaves `error`.
+
+The watchdog continues monitoring after every reminder, including when the orchestrator yields after a working steer. If the orchestrator's terminal itself becomes `finished` before a job decision, the watchdog records `orchestrator_finished` and exits 2. `--outlive-parent` lets it record that outcome after its parent exits.
 
 Use lifecycle notifications for supervision. On failure, inspect `hc read <watchdog>` and the state file. `idle_reminder_suppressed` reports cooldown, attempt limit, or pending delivery. Inspect delivery before clearing `pending` with the watchdog stopped. Preserve state and the user's core while diagnosing. Runtime expiry leaves the job incomplete.
 

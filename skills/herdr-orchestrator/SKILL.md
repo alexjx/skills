@@ -42,13 +42,13 @@ Reuse an eligible panel or launch an [approved slot](references/workers.md#appro
 Dispatch ready work and perform your eligible local duties before yielding. When further progress depends on a message, keep the job and watchdog open and resume on the notification. The watchdog alone polls status. Do not use `hc wait` or routine pings. Diagnose specific lifecycle or delivery failures. Confirm reassignment if an item lacks an owner. If only human input can advance the job, leave blocked items unchecked and report the input needed.
 
 - On `WATCHDOG_RECONCILE`, [reconcile every worker](#reconcile-an-idle-job) before continuing the job.
-- On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling workers and rely on incoming `hc` notification messages for results and blockers. Re-read this skill, keep implementation with the assigned workers, and yield the turn when the next action depends on a report.
+- On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling. Hand off implementation and debugging with the latest checkpoints, and dispatch ready work before yielding. If all workers are inactive, reconcile their assignments first. Yield when the next action depends on an `hc` notification.
 - On `WATCHDOG_WORKER_ERROR`, use the supplied `hc read` command and match the worker to its pending assignment. For recoverable failures, preserve completed work and send a continuation from the last verified checkpoint. Otherwise follow the agreed reassignment or blocker process.
 
 ### Reconcile an idle job
 
 Account for every worker in the reminder or plan, including those with no active assignment. Match assignments with reports, checkpoints, and artifacts. Record verified outcomes, pending handoffs, and blockers in the plan and worker records.
 
-An `idle` or `done` status leaves a task unverified. For missing reports, check checkpoints and artifacts first. Use one targeted `hc read` if needed, then request missing evidence. Resolve write ownership and uncertain delivery before replaying or reassigning work.
+Treat `idle`, `done`, and `finished` workers' assignments as unverified until you check their reports and artifacts. For missing reports, check checkpoints and artifacts first. Use one targeted `hc read` if needed, then request missing evidence from a live worker or recover the assignment from the last verified checkpoint. Resolve write ownership and uncertain delivery before replaying or reassigning work.
 
 Finish reconciling every worker before dispatching, advancing phases, or deciding the job outcome. Keep unresolved handoffs and dependent work pending.

@@ -18,9 +18,9 @@ buffer = b""
 working_until = 0
 current_cwd = None
 notification_markers = {
-    b"WATCHDOG_RECONCILE": b"WATCHDOG_REMINDER_RECEIVED",
-    b"WATCHDOG_ORCHESTRATOR_WORKING": b"WATCHDOG_WORKING_REMINDER_RECEIVED",
-    b"WATCHDOG_WORKER_ERROR": b"WATCHDOG_WORKER_ERROR_RECEIVED",
+    b"Type: WATCHDOG_RECONCILE": b"WATCHDOG_REMINDER_RECEIVED",
+    b"Type: WATCHDOG_ORCHESTRATOR_WORKING": b"WATCHDOG_WORKING_REMINDER_RECEIVED",
+    b"Type: WATCHDOG_WORKER_ERROR": b"WATCHDOG_WORKER_ERROR_RECEIVED",
 }
 while True:
     if a.cwd_file:
@@ -29,6 +29,8 @@ while True:
             os.chdir(requested_cwd)
             current_cwd = requested_cwd
     state = "working" if time.monotonic() < working_until else a.control.read_text().strip()
+    if state == "exit":
+        break
     if state != previous:
         # OSC 7501 uses colon-delimited key=value fields, not JSON.
         record = "app=watchdog-fixture:state=" + state

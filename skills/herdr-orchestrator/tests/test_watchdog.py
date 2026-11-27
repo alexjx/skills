@@ -1,7 +1,10 @@
 """Isolated tests. No hc process or network required."""
 import hashlib
 import importlib.util
+import io
 import json
+import os
+import re
 import sys
 import tempfile
 import unittest
@@ -19,6 +22,54 @@ if SPEC.origin and Path(SPEC.origin).exists():
 def terminal(address, cwd, status="idle"):
     return {"address": address, "state": "live", "status": {"state": status},
             "foreground": {"cwd": None if cwd is None else str(cwd)}}
+
+
+class LogTests(unittest.TestCase):
+    def agent_log(self, snapshot, previous=None, *, width=64):
+        output = io.StringIO()
+        with patch.object(w.shutil, "get_terminal_size", return_value=os.terminal_size((width, 24))), \
+                patch("sys.stdout", output):
+            w.log_agents(snapshot, previous, "t1")
+        return output.getvalue()
+
+    def test_initial_snapshot_groups_and_wraps_many_workers(self):
+        workers = {f"t{number}": w.AgentObservation("idle") for number in range(10, 49)}
+        snapshot = {"t1": w.AgentObservation("idle", "orchestrator"),
+                    "t2": w.AgentObservation("done", "reviewer"),
+                    "t3": w.AgentObservation("finished", "reviewer"), **workers}
+        for terminal_width, expected_width in [(64, 64), (120, 96)]:
+            with self.subTest(terminal_width=terminal_width):
+                output = self.agent_log(snapshot, width=terminal_width)
+                lines = output.splitlines()
+                self.assertIn("Agents", lines[0])
+                self.assertIn("t1 (orchestrator) idle", output)
+                self.assertRegex(output, r"reviewer\s+2\s*/\s*2\s*\|\s*workers\s+39\s*/\s*39")
+                if terminal_width == 120:
+                    self.assertIn("t1 (orchestrator) idle | reviewer 2 / 2 | workers 39 / 39", lines[0])
+                self.assertRegex(output, r"reviewer\s+done[^\n]*\bt2\b")
+                self.assertRegex(output, r"reviewer\s+finished[^\n]*\bt3\b")
+                self.assertTrue(all(len(line) <= expected_width for line in lines), output)
+                self.assertCountEqual(re.findall(r"\bt\d{2}\b", output), workers)
+                group_rows = [match.start() for line in lines if (match := re.search(r"\bt\d{2}\b", line))]
+                self.assertGreater(len(group_rows), 1, output)
+                self.assertEqual(len(set(group_rows)), 1, output)
+
+    def test_followup_lists_only_changed_added_and_removed_workers(self):
+        workers = {f"t{number}": w.AgentObservation("working") for number in range(10, 46)}
+        previous = {"t1": w.AgentObservation("working", "orchestrator"), **workers}
+        snapshot = {**previous, "t10": w.AgentObservation("finished"),
+                    "t12": w.AgentObservation("working", "planner"),
+                    "t99": w.AgentObservation("idle", "reviewer")}
+        del snapshot["t11"]
+        output = self.agent_log(snapshot, previous, width=120)
+        self.assertIn("Changes", output.splitlines()[0])
+        self.assertIn("t1 (orchestrator) working", output)
+        self.assertRegex(output, r"planner 0 / 1\s*\|\s*reviewer 1 / 1\s*\|\s*workers\s+1\s*/\s*34")
+        self.assertRegex(output, r"worker\s+finished[^\n]*\bt10\b")
+        self.assertRegex(output, r"reviewer\s+idle[^\n]*\bt99\b")
+        self.assertRegex(output, r"worker\s+removed[^\n]*\bt11\b")
+        self.assertRegex(output, r"planner\s+working[^\n]*\bt12\b")
+        self.assertCountEqual(re.findall(r"\bt\d{2}\b", output), ["t10", "t11", "t12", "t99"])
 
 
 class GateTests(unittest.TestCase):
@@ -354,8 +405,23 @@ class FileTests(unittest.TestCase):
                    {"address": "t3", "state": "live", "status": {"state": "working"}},
                    {"address": "t9", "state": "live", "status": {"state": "working"}}]
         with patch.object(client, "call", side_effect=[{"core": {"id": "test-core"}}, {"terminals": entries}]):
-            self.assertEqual(client.snapshot("t9"),
-                             {"t1": "idle", "t2": "missing", "t3": "working"})
+            self.assertEqual(client.snapshot("t9"), {"t1": w.AgentObservation("idle", "orchestrator"),
+                                                     "t2": w.AgentObservation("missing"),
+                                                     "t3": w.AgentObservation("working")})
+
+    def test_snapshot_reads_roles_for_finished_and_missing_required_agents(self):
+        client = w.HC(self.config)
+        orch = {**terminal("t1", self.root), "labels": {"watchdog-role": "reviewer"}}
+        reviewer = {**terminal("t2", self.root), "labels": {"watchdog-role": "reviewer"}}
+        finished = {**reviewer, "state": "finished", "status": None}
+        core = {"core": {"id": "test-core"}}
+        polls = [core, {"terminals": [orch, reviewer]}, core, {"terminals": [orch, finished]},
+                 core, {"terminals": [orch]}, core, {"terminals": [orch]}]
+        with patch.object(client, "call", side_effect=polls):
+            for status in ["idle", "finished", "missing", "missing"]:
+                with self.subTest(status=status):
+                    self.assertEqual(client.snapshot("t9"), {"t1": w.AgentObservation("idle", "orchestrator"),
+                                                             "t2": w.AgentObservation(status, "reviewer")})
 
     def test_membership_change_even_when_new_member_is_idle(self):
         gate = w.StatusGate(20, 10, w.QUIET_STATES)
@@ -376,8 +442,8 @@ class FileTests(unittest.TestCase):
         with patch.object(client, "call", side_effect=[
             {"core": {"id": "test-core"}}, {"terminals": [first]},
             {"core": {"id": "test-core"}}, {"terminals": [later]}]):
-            self.assertEqual(client.snapshot("t9")["t1"], "idle")
-            self.assertEqual(client.snapshot("t9")["t1"], "changed")
+            self.assertEqual(client.snapshot("t9")["t1"], w.AgentObservation("idle", "orchestrator"))
+            self.assertEqual(client.snapshot("t9")["t1"], w.AgentObservation("changed", "orchestrator"))
 
     def test_unreadable_or_malformed_plan_not_complete(self):
         w.write_decision(self.config, "complete", "checks passed")
@@ -460,11 +526,12 @@ class FileTests(unittest.TestCase):
         stop = w.threading.Event()
         def stopping_wait(_):
             stop.set()
+        snapshot = {"t1": w.AgentObservation("working", "orchestrator"), "t2": w.AgentObservation("idle")}
         with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
                 patch.object(w.signal, "signal"), \
                 patch.object(w.threading, "Event", return_value=stop), \
                 patch.object(stop, "wait", side_effect=stopping_wait), \
-                patch.object(w.HC, "snapshot", return_value={"t1": "working", "t2": "idle"}):
+                patch.object(w.HC, "snapshot", return_value=snapshot):
             self.assertEqual(w.run(self.config), 130)
         self.assertEqual(json.loads(self.config.state.read_text())["outcome"], "stopped")
 
@@ -531,9 +598,10 @@ class FileTests(unittest.TestCase):
         self.assertEqual(engine.state["outcome"], "monitoring")
 
     def test_run_exits_incomplete_if_orchestrator_terminal_finished(self):
+        snapshot = {"t1": w.AgentObservation("finished", "orchestrator"), "t2": w.AgentObservation("finished")}
         with patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
                 patch.object(w.signal, "signal"), \
-                patch.object(w.HC, "snapshot", return_value={"t1": "finished", "t2": "finished"}), \
+                patch.object(w.HC, "snapshot", return_value=snapshot), \
                 patch.object(w.HC, "send") as send, \
                 patch.object(w.threading.Event, "wait", side_effect=AssertionError("must exit")) as wait:
             self.assertEqual(w.run(self.config), 2)

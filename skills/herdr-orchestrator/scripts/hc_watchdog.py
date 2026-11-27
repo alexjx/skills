@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import contextlib
 import dataclasses
 import fcntl
@@ -12,10 +13,12 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 
@@ -24,6 +27,8 @@ INACTIVE_STATES = QUIET_STATES | {"finished"}
 WORKING_STATES = {"working"}
 NOTIFIABLE_STATES = QUIET_STATES | WORKING_STATES
 TERMINAL_ID = re.compile(r"t[0-9a-z]+")
+ROLE_LABEL = "watchdog-role"
+ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
 PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 
@@ -32,8 +37,53 @@ class DeliveryNotAttempted(RuntimeError):
     """Herdr did not reach the point of typing the reminder."""
 
 
-def emit(event, **fields):
-    print(json.dumps({"time": time.time(), "event": event, **fields}), flush=True)
+@dataclasses.dataclass(frozen=True)
+class AgentObservation:
+    status: str | None
+    role: str = "worker"
+
+
+def emit(label, message, *, rows=()):
+    width = max(40, min(96, shutil.get_terminal_size(fallback=(96, 24)).columns))
+    prefix = f"{time.strftime('%H:%M:%S')}  {label:<8}  "
+    indent = " " * len(prefix)
+    wrapper = textwrap.TextWrapper(width=width, break_long_words=False, break_on_hyphens=False)
+    wrapper.initial_indent = prefix
+    wrapper.subsequent_indent = indent
+    lines = wrapper.wrap(message)
+    label_width = min(max((len(name) for name, _ in rows), default=0), width - len(indent) - 8)
+    for name, ids in rows:
+        if len(name) > label_width:
+            wrapper.initial_indent = wrapper.subsequent_indent = indent
+            lines.extend(wrapper.wrap(name))
+            name = ""
+        wrapper.initial_indent = f"{indent}{name:<{label_width}}  "
+        wrapper.subsequent_indent = " " * len(wrapper.initial_indent)
+        lines.extend(wrapper.wrap(" ".join(ids)))
+    print(*lines, sep="\n", flush=True)
+
+
+def log_agents(snapshot, previous, orchestrator):
+    leader_state = snapshot[orchestrator].status or "unknown"
+    by_role = defaultdict(list)
+    groups = defaultdict(list)
+    for ident in sorted(snapshot.keys() - {orchestrator}, key=lambda ident: (len(ident), ident)):
+        agent = snapshot[ident]
+        by_role[agent.role].append(agent.status)
+        if previous is None or previous.get(ident) != agent:
+            groups[f"{agent.role} {agent.status or 'unknown'}"].append(ident)
+    if previous is not None:
+        removed = previous.keys() - snapshot.keys() - {orchestrator}
+        for ident in sorted(removed, key=lambda ident: (len(ident), ident)):
+            groups[f"{previous[ident].role} removed"].append(ident)
+
+    counts = []
+    for role, statuses in sorted(by_role.items()):
+        name = "workers" if role == "worker" else role
+        inactive = sum(status in INACTIVE_STATES for status in statuses)
+        counts.append(f"{name} {inactive} / {len(statuses)}")
+    summary = " | ".join([f"{orchestrator} (orchestrator) {leader_state}", *(counts or ["workers 0 / 0"])])
+    emit("Agents" if previous is None else "Changes", summary, rows=sorted(groups.items()))
 
 
 def atomic_json(path: Path, value):
@@ -254,17 +304,39 @@ class HC:
     def __init__(self, cfg):
         self.cfg = cfg
         self.versions = {}
+        self.roles = {}
 
-    def call(self, args):
-        result = subprocess.run(["hc", *args], capture_output=True, text=True,
-                                timeout=self.cfg.command_timeout, check=False)
+    def call(self, args, *, request=None):
+        input_text = json.dumps(request) + "\n" if request is not None else None
+        try:
+            result = subprocess.run(["hc", *args], input=input_text, capture_output=True, text=True,
+                                    timeout=self.cfg.command_timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(f"hc {args[0]}", exc.timeout) from exc
         if result.returncode:
-            detail = f"hc {args[0]} failed ({result.returncode}): {result.stderr.strip()[:1000]}"
+            stderr = result.stderr.strip()
+            try:
+                error = json.loads(stderr)["error"]
+                detail = str(error["message"])
+                if hint := error.get("hint"):
+                    detail += f" | {hint}"
+            except (ValueError, TypeError, KeyError):
+                detail = stderr
+            detail = f"hc {args[0]} exited {result.returncode} | {detail[:1000]}"
             if args[0] == "send" and result.returncode in {3, 9, 10, 11}:
                 # herdr-core rejects missing, blocked, mismatched, and finished targets before typing.
                 raise DeliveryNotAttempted(detail)
             raise RuntimeError(detail)
-        return json.loads(result.stdout)
+        response = json.loads(result.stdout)
+        if request is None:
+            return response
+        if isinstance(response, dict) and response.get("id") == request["id"]:
+            if "result" in response:
+                return response["result"]
+            error = response.get("error")
+            if isinstance(error, dict) and error.get("message"):
+                raise RuntimeError(f"{request['method']} failed | {error['message']}")
+        raise ValueError(f"Unsupported hc response for {request['method']}")
 
     def verify_core(self):
         server = self.call(["server", "status", "--json"])
@@ -272,11 +344,24 @@ class HC:
                 or server["core"].get("id") != self.cfg.core_id):
             raise RuntimeError("hc core identity changed or is unavailable")
 
+    def observed_role(self, ident, labels):
+        if ident == self.cfg.orchestrator:
+            return "orchestrator"
+        role = labels.get(ROLE_LABEL) if isinstance(labels, dict) else None
+        if isinstance(role, str) and ROLE_NAME.fullmatch(role) and role not in {"orchestrator", "workers"}:
+            return role
+        return "worker"
+
     def snapshot(self, self_id):
         self.verify_core()
-        data = self.call(["ls", "--json", "--all", "--label", self.cfg.label])
+        # hc ls omits terminal labels. Fetch the full records in one request.
+        key, value = self.cfg.label.split("=", 1)
+        data = self.call(["connect", "--json"], request={
+            "jsonrpc": "2.0", "id": 1, "method": "terminal.list",
+            "params": {"all": True, "labels": {key: value}},
+        })
         if not isinstance(data, dict) or not isinstance(data.get("terminals"), list):
-            raise ValueError("Unsupported hc ls JSON")
+            raise ValueError("Unsupported hc terminal list")
         snapshot = {}
         for entry in data["terminals"]:
             ident = entry.get("address") if isinstance(entry, dict) else None
@@ -286,18 +371,23 @@ class HC:
                 continue
             if ident in snapshot:
                 raise ValueError("Duplicate hc terminal ID")
-            if entry.get("state") != "live":
+            if entry.get("state") == "live":
+                status = entry.get("status")
+                word = status.get("state") if isinstance(status, dict) else status if isinstance(status, str) else None
+                version = (entry.get("created_ms"), entry.get("turn"), entry.get("status_ms"))
+                changed = ident in self.versions and self.versions[ident] != version
+                self.versions[ident] = version
+                if changed and word in QUIET_STATES:
+                    word = "changed"
+            else:
                 self.versions.pop(ident, None)
-                snapshot[ident] = "finished" if entry.get("state") == "finished" else None
-                continue
-            status = entry.get("status")
-            word = status.get("state") if isinstance(status, dict) else status if isinstance(status, str) else None
-            version = (entry.get("created_ms"), entry.get("turn"), entry.get("status_ms"))
-            changed = ident in self.versions and self.versions[ident] != version
-            self.versions[ident] = version
-            snapshot[ident] = "changed" if changed and word in QUIET_STATES else word
+                word = "finished" if entry.get("state") == "finished" else None
+            snapshot[ident] = AgentObservation(word, self.observed_role(ident, entry.get("labels")))
         for ident in self.cfg.agents:
-            snapshot.setdefault(ident, "missing")
+            if ident not in snapshot:
+                role = self.roles.get(ident) or self.observed_role(ident, None)
+                snapshot[ident] = AgentObservation("missing", role)
+        self.roles = {ident: agent.role for ident, agent in snapshot.items()}
         return snapshot
 
     @staticmethod
@@ -361,7 +451,7 @@ class Engine:
         if outcome:
             self.state["outcome"] = outcome
             self.save()
-            emit(outcome, run_id=self.cfg.run_id)
+            emit(outcome.capitalize(), self.cfg.run_id)
         return outcome
 
     def step(self, snapshot, now, send):
@@ -371,8 +461,7 @@ class Engine:
         if orchestrator_status == "finished":
             self.state["outcome"] = "orchestrator_finished"
             self.save()
-            emit("orchestrator_finished", orchestrator=self.cfg.orchestrator, run_id=self.cfg.run_id,
-                 reason="orchestrator terminal exited before a job decision")
+            emit("Stopped", f"Orchestrator {self.cfg.orchestrator} exited before a job decision")
             return "orchestrator_finished"
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
@@ -386,7 +475,7 @@ class Engine:
         if resumed or budget_reset:
             self.save()
         if resumed:
-            emit("orchestrator_resumed")
+            emit("Activity", f"Orchestrator {self.cfg.orchestrator} resumed after the idle reminder")
         ready = self.idle_gate.observe(snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
         if self.notify_worker_errors(snapshot, send):
@@ -410,8 +499,12 @@ class Engine:
             reason = None
         if reason != self.idle_suppression:
             self.idle_suppression = reason
-            if reason:
-                emit("idle_reminder_suppressed", reason=reason, attempts=self.state["idle_attempts"])
+            if reason == "awaiting_orchestrator_activity":
+                emit("Waiting", "Watching for orchestrator activity after uncertain delivery")
+            elif reason == "idle_attempt_limit":
+                emit("Waiting", f"Idle reminder limit reached ({self.state['idle_attempts']} attempts)")
+            elif reason == "cooldown":
+                emit("Waiting", f"Idle reminder cooldown ({math.ceil(self.cooldown_until - now)}s left)")
         if reason:
             return "monitoring"
         number = self.state["reminders"] + 1
@@ -497,11 +590,15 @@ class Engine:
                    f"Job/item: {self.cfg.run_id}\nMessage ID: {message_id}\n"
                    f"From: watchdog-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', 'watchdog')} | watchdog\n"
                    f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
-        emit("reminder_attempt", number=number, kind=kind, message_id=message_id, destination=self.cfg.orchestrator)
+        summary = f"{subject} to {self.cfg.orchestrator} (#{number})"
+        emit("Sending", summary)
         result = send(message, **delivery)
         if not isinstance(result, dict) or type(result.get("turn")) is not int:
-            raise ValueError("Ambiguous hc send response; reminder remains pending")
-        emit("reminder_returned", message_id=message_id, result=result)
+            raise ValueError("Ambiguous hc send response. Reminder remains pending")
+        confirmation = f"{summary} | turn {result['turn']}"
+        if result.get("started") is False:
+            confirmation += " | activity unconfirmed"
+        emit("Sent", confirmation)
         return "sent"
 
 
@@ -513,7 +610,7 @@ def run(cfg):
         raise ValueError("Watchdog cannot be a monitored agent or orchestrator")
     stop = threading.Event()
     def request_stop(signum, _frame):
-        emit("stop_requested", signal=signum)
+        emit("Stopping", f"Received {signal.Signals(signum).name}")
         stop.set()
     for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
         signal.signal(sig, request_stop)
@@ -522,35 +619,37 @@ def run(cfg):
         engine.save()
         started = time.monotonic()
         last_snapshot = None
-        emit("started", run_id=cfg.run_id, watchdog=self_id)
+        emit("Started", f"{cfg.run_id} | watchdog {self_id} | idle {cfg.idle_seconds:g}s | "
+             f"handoff {cfg.orchestrator_working_seconds:g}s")
         while not stop.is_set():
             if outcome := engine.finish_if_decided():
                 return 0 if outcome == "complete" else 2
             if time.monotonic() - started >= cfg.max_runtime_seconds:
                 engine.state["outcome"] = "expired"
                 engine.save()
-                emit("expired", reason="maximum runtime reached; job remains incomplete")
+                emit("Expired", "Maximum runtime reached. Job remains incomplete")
                 return 2
             try:
                 snapshot = client.snapshot(self_id)
                 if snapshot != last_snapshot:
-                    emit("agents", states=snapshot)
+                    log_agents(snapshot, last_snapshot, cfg.orchestrator)
                     last_snapshot = snapshot
-                outcome = engine.step(snapshot, time.monotonic(), client.send)
+                statuses = {ident: agent.status for ident, agent in snapshot.items()}
+                outcome = engine.step(statuses, time.monotonic(), client.send)
                 if outcome == "complete":
                     return 0
                 if outcome in {"blocked", "orchestrator_finished"}:
                     return 2
             except DeliveryNotAttempted as exc:
-                emit("observation_or_delivery_error", detail=str(exc))
+                emit("Rejected", str(exc))
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 engine.idle_gate.reset()
                 engine.working_gate.reset()
-                emit("observation_or_delivery_error", detail=str(exc))
+                emit("Error", str(exc))
             stop.wait(cfg.poll_seconds)
         engine.state["outcome"] = "stopped"
         engine.save()
-        emit("stopped", reason="job completion not asserted")
+        emit("Stopped", "Job remains incomplete")
         return 130
 
 
@@ -567,16 +666,16 @@ def main():
                 if read_decision(cfg) != "blocked":
                     raise ValueError("No blocked decision for this run")
                 cfg.completion.unlink()
-            emit("block_cleared", run_id=cfg.run_id)
+            emit("Decision", f"Cleared blocked decision for {cfg.run_id}")
             return 0
         if args.command == "run":
             return run(cfg)
         outcome = "complete" if args.command == "complete" else "blocked"
         write_decision(cfg, outcome, args.evidence)
-        emit("decision_written", run_id=cfg.run_id, status=outcome)
+        emit("Decision", f"Marked {cfg.run_id} {outcome}")
         return 0
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        emit("fatal", detail=str(exc))
+        emit("Error", str(exc))
         return 2
 
 

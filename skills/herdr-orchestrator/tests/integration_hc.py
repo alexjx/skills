@@ -95,6 +95,7 @@ def run():
         address = launch(name, argv, label, cwd)
         wait_state(address, "working" if name == "worker" else "done", cwd=SCRATCH)
         agents.append(address)
+    hc("label", agents[1], "watchdog-role=reviewer")
     orchestrator = hc("get", agents[0])
     assert orchestrator["cwd"] == str(other_directory), orchestrator
     assert orchestrator["foreground"]["cwd"] == str(SCRATCH), orchestrator
@@ -146,6 +147,11 @@ def run():
     assert state["outcome"] == "complete" and state["reminders"] == 1
     log = command(["hc", "read", "--lines", "100", watcher])
     (SCRATCH / "watchdog.log").write_text(log)
+    assert "Started" in log and "Agents" in log and any(event in log for event in ("Sending", "Sent")), log
+    log_words = " ".join(log.split())
+    assert f"{agents[0]} (orchestrator) done | reviewer 0 / 1" in log_words, log
+    assert "reviewer 1 / 1" in log_words, log
+    assert f"reviewer blocked {agents[1]}" in log_words, log
     hc("label", watcher, "watchdog-job=")
     Path(cfg["completion"]).unlink()
     plan.write_text("- [x] Implement\n- [ ] Verify human decision\n")
@@ -188,7 +194,11 @@ def run():
     worker = hc("get", agents[1])
     assert (worker["state"], worker["exit_code"]) == ("finished", 0), worker
     hc("wait", agents[0], "--output", "WATCHDOG_REMINDER_RECEIVED", "--timeout", "10")
-    (SCRATCH / "working-watchdog.log").write_text(command(["hc", "read", "--lines", "100", working_watcher]))
+    working_log = command(["hc", "read", "--lines", "100", working_watcher])
+    (SCRATCH / "working-watchdog.log").write_text(working_log)
+    working_log_words = " ".join(working_log.split())
+    assert "reviewer 1 / 1" in working_log_words, working_log
+    assert f"reviewer finished {agents[1]}" in working_log_words, working_log
     delivered = received.read_bytes()[working_start:]
     assert delivered.count(working_notice) == 1, delivered
     assert idle_notice in delivered, "Watchdog must reconcile after the orchestrator yields and the worker exits"
@@ -230,6 +240,7 @@ def run():
     (SCRATCH / "outside-watchdog.log").write_text(command(["hc", "read", "--lines", "100", watcher]))
     print(json.dumps({"result": "passed", "evidence": str(SCRATCH),
                       "checks": ["isolated core", "OSC idle states", "background launch", "self excluded",
+                                 "role counts reflect working, blocked, done, and finished terminals",
                                  "stale signal ignored", "conditional reminder delivered", "unchecked plan rejected",
                                  "working reminder delivered once with both agents working",
                                  "same watchdog reconciles after the orchestrator yields and the worker exits",

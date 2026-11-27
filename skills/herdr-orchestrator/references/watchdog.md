@@ -8,8 +8,8 @@ Before dispatching any work, including planning:
 
 - Verify the orchestrator is live on the recorded core and within the [project prefix](local-agents.md#verify-locality-before-delivery).
 - Create `.agents/tasks/<job-id>/` and the config below. Choose a unique run ID and record it with the config path in the job plan.
-- Apply `hc label <address> watchdog-job=<run-id>` to the orchestrator and workers. Label new workers before dispatch so the watchdog discovers them.
-- Launch the watchdog and record its terminal ID. With `hc get --json` and `hc read`, confirm the watchdog is live in scope, logs `started` then `agents`, and has known statuses for required agents with no errors.
+- Apply `hc label <address> watchdog-job=<run-id>` to the orchestrator and workers before dispatch. To show a distinct role, set both labels with `hc label t12 watchdog-job=job-42-run-1 watchdog-role=reviewer`. Use role names such as `reviewer`, `planner`, or `integration-reviewer`. Update the role label when a terminal changes roles. Agents without a role label appear under `workers`.
+- Launch the watchdog and record its terminal ID. With `hc get --json` and `hc read`, confirm the watchdog is live in scope, logs `Started` then `Agents`, and shows known statuses for required agents without errors.
 
 On resume, verify the existing watchdog and recover failures before dispatch. Follow the [notification handling rules](../SKILL.md#wait-for-messages).
 
@@ -31,7 +31,7 @@ Save as `.agents/tasks/<job-id>/watchdog.json`, replacing example identities and
 }
 ```
 
-Keep the orchestrator in `agents` and the watchdog out. Use the label for replaceable workers. Keep exited workers' records and job label until reconciliation so `hc ls --all` can report them as `finished`. After reconciling a worker, verify its label and remove it with `hc label <worker> watchdog-job=`. Update the config first if the worker is listed in `agents`.
+Keep the orchestrator in `agents` and the watchdog out. Use the job label for replaceable workers. Keep exited workers' records and labels until reconciliation so the watchdog can show them as `finished` under their assigned role. After reconciling a worker, verify its labels and remove them with `hc label <worker> watchdog-job= watchdog-role=`. Update the config first if the worker is listed in `agents`.
 
 For config or core changes, stop the old watchdog, use a new run ID, label, state, and decision, and relabel remaining participants. Keep the job ID and plan.
 
@@ -77,7 +77,7 @@ On exit notification, confirm the state outcome. Verified completion exits 0. A 
 
 The watchdog continues monitoring after every reminder, including when the orchestrator yields after a working steer. If the orchestrator's terminal itself becomes `finished` before a job decision, the watchdog records `orchestrator_finished` and exits 2. `--outlive-parent` lets it record that outcome after its parent exits.
 
-Use lifecycle notifications for supervision. On failure, inspect `hc read <watchdog>` and the state file. `idle_reminder_suppressed` reports cooldown, attempt limit, or pending delivery. Inspect delivery before clearing `pending` with the watchdog stopped. Preserve state and the user's core while diagnosing. Runtime expiry leaves the job incomplete.
+Use lifecycle notifications for supervision. `hc read <watchdog>` shows the orchestrator's status and each role's inactive count over its monitored total. For example, `reviewer 2 / 2` means both reviewers are `idle`, `done`, or `finished`. `Agents` lists the initial IDs by role and status. `Changes` shows current counts and lists only IDs that changed role or status, joined, or left. `Waiting` explains cooldown, attempt limits, and uncertain delivery. On failure, also inspect the state file. Inspect delivery before clearing `pending` with the watchdog stopped. Preserve state and the user's core while diagnosing. Runtime expiry leaves the job incomplete.
 
 ## Integration verification
 

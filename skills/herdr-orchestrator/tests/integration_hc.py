@@ -6,6 +6,7 @@ All synthetic terminals and the isolated server are cleaned up in finally.
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/hc_watchdog.py"
+JOB_SCRIPT = SCRIPT.with_name("hc_job.py")
 FIXTURE = Path(__file__).parent / "fixtures/hc_agent.py"
 SCRATCH = ROOT / ".agents/tasks/watchdog-poc" / uuid.uuid4().hex[:8]
 SCRATCH.mkdir(parents=True)
@@ -260,8 +262,69 @@ def run():
                                  "watchdog outlives its orchestrator to record the incomplete outcome"]}))
 
 
+def run_job_cli():
+    folder = SCRATCH / "cli-job"
+    folder.mkdir()
+    lead_control, worker_control = folder / "lead.control", folder / "worker.control"
+    lead_control.write_text("done")
+    worker_control.write_text("idle")
+    lead_received, worker_received = folder / "lead.received", folder / "worker.received"
+    lead = launch("cli-lead", [sys.executable, str(FIXTURE), str(lead_control), str(lead_received)], cwd=folder)
+    wait_state(lead, "done", cwd=folder)
+    plan = folder / "plan.md"
+    plan.write_text("- [ ] Verify plan <!-- hc:item plan -->\n")
+    manifest = folder / "job.json"
+
+    def job(*args):
+        return json.loads(command(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(manifest), *args]))
+
+    job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
+    spec = json.loads(manifest.read_text())
+    spec["slots"]["planner"] = {"role": "planner", "workspace": str(folder),
+                                "launch": [sys.executable, str(FIXTURE), str(worker_control), str(worker_received)]}
+    spec["items"]["plan"] = {"role": "planner", "context": "Plan the verified change",
+                             "action": "Return the plan artifact", "done_when": "The plan is available"}
+    manifest.write_text(json.dumps(spec))
+    started = job("watchdog", "start")
+    watcher = started["terminal"]
+    terminals.append(watcher)
+    assert started["ready"], (started, hc("get", watcher), hc("read", "--json", watcher))
+    assert job("watchdog", "start")["terminal"] == watcher
+    worker = job("launch", "planner")["terminal"]
+    terminals.append(worker)
+    wait_state(worker, "idle", cwd=folder)
+    job("context", "planner", "--fresh", "--evidence", "Synthetic worker started in an empty context")
+    assert job("status")["ready"] == {"plan": ["planner"]}
+    dispatched = job("dispatch", "plan", "--to", "planner")
+    assignment = dispatched["message_id"]
+    hc("wait", worker, "--output", "PLAN_TASK_RECEIVED", "--timeout", "10")
+    assert assignment.encode() in worker_received.read_bytes()
+    reply = shlex.split(job("message", assignment)["text"].splitlines()[-1])
+    artifact = folder / "verified-plan.md"
+    artifact.write_text("# Verified work plan\n")
+    Path(reply[-1]).write_text(f"Artifact {artifact}\n\nSkills read: herdr-orchestrator, hc --skill\n")
+    delivered = json.loads(command(reply))
+    assert delivered["message_id"] == f"{assignment}.report"
+    hc("wait", lead, "--output", "WORKER_OUTCOME_RECEIVED", "--timeout", "10")
+    assert delivered["message_id"].encode() in lead_received.read_bytes()
+    assert json.loads(command(reply))["turn"] == delivered["turn"]
+    job("resolve", assignment, "verified", "--artifact", str(artifact), "--evidence", "Verified plan contents")
+    assert job("sync-checklist")["updated"] == ["plan"]
+    assert "- [x]" in plan.read_text()
+    job("release", "planner")
+    assert job("status")["unbound_slots"] == ["planner"]
+    assert [event["action"] for event in job("worker", "planner")["events"]] == ["launched", "context", "released"]
+    job("complete", "--evidence", "Verified synthetic plan and CLI handoff")
+    hc("wait", watcher, "--timeout", "15")
+    assert hc("get", watcher)["exit_code"] == 0
+    print(json.dumps({"result": "passed", "checks": ["job initialization", "watchdog reuse", "worker launch",
+                      "stored assignment and generated reply", "duplicate report protection", "item verification",
+                      "linked checklist", "worker release", "job completion"]}))
+
+
 try:
     run()
+    run_job_cli()
 finally:
     for terminal in reversed(terminals):
         subprocess.run(["hc", "kill", terminal], env=env, capture_output=True, timeout=10)

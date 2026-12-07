@@ -1,0 +1,593 @@
+#!/usr/bin/env -S uv run
+"""Manage a local Herdr job and its durable assignment and delivery records."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+from hc_job_spec import JobSpec, nonempty, token
+from hc_protocol import Endpoint, parse_message, render_assignment, render_report
+from hc_runtime import Runtime, discover_core
+from hc_watchdog import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID,
+                         atomic_json, atomic_text, checklist_entries, instance_lock, read_decision, write_decision)
+
+
+ASSIGNMENT_KINDS = {"planner": "PLAN_TASK", "designer": "DESIGN_TASK", "coder": "IMPLEMENTATION_TASK",
+                    "reviewer": "REVIEW_REQUEST", "integrator": "INTEGRATION_TASK"}
+CHECKLIST_LINK = re.compile(r"<!--\s*hc:item\s+(\S+)\s*-->\s*$")
+
+
+def state_path(job_file):
+    return job_file.with_suffix(".state.json")
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(asdict(value), default=str, sort_keys=True).encode()).hexdigest()
+
+
+def init(args, job_file):
+    if job_file.exists() or state_path(job_file).exists():
+        raise ValueError("A job or ledger already exists at this location")
+    ident = token(args.id, "job ID")
+    orchestrator = token(args.orchestrator, "orchestrator agent ID")
+    project, plan = args.project.resolve(), args.plan.resolve()
+    if not (project.is_dir() and plan.is_file() and plan.is_relative_to(project) and job_file.is_relative_to(project)):
+        raise ValueError("Use an existing project and keep the job manifest and Markdown plan in the project")
+    if not TERMINAL_ID.fullmatch(args.terminal):
+        raise ValueError("Use a canonical local orchestrator terminal ID")
+    config_path = args.watchdog_config or job_file.with_suffix(".watchdog.json")
+    config_path = config_path.resolve()
+    if args.watchdog_config:
+        config = Config.load(config_path)
+        if (config.plan != plan or config.orchestrator != args.terminal
+                or config.cwd_prefix not in {None, project}):
+            raise ValueError("Existing watchdog config must match the plan, orchestrator, and project scope")
+    else:
+        if config_path.exists():
+            raise ValueError(f"Pass --watchdog-config to adopt {config_path}")
+        run_id = f"{ident}-{uuid.uuid4().hex[:8]}"
+        raw_config = {
+            "run_id": run_id, "core_id": discover_core(), "orchestrator": args.terminal,
+            "agents": [args.terminal], "label": f"watchdog-job={run_id}", "plan": str(plan),
+            "cwd_prefix": str(project), "completion": str(job_file.with_suffix(".decision.json")),
+            "state": str(job_file.with_suffix(".watchdog-state.json")),
+        }
+        config = Config(**{**raw_config, "plan": plan, "cwd_prefix": project,
+                          "completion": Path(raw_config["completion"]), "state": Path(raw_config["state"])})
+    if len({job_file, state_path(job_file), config_path, plan, config.state, config.completion}) != 6:
+        raise ValueError("The job manifest, plan, and state files must have distinct paths")
+    runtime = Runtime(config, config_path)
+    leader, _ = runtime.verify_route(args.terminal, args.terminal)
+    workspace = Path(leader["foreground"]["cwd"]).resolve()
+    if not workspace.is_relative_to(project):
+        raise ValueError("The orchestrator's live workspace is outside the project")
+    if not args.watchdog_config:
+        atomic_json(config_path, raw_config)
+    atomic_json(job_file, {
+        "job_id": ident, "project": str(project), "plan": str(plan), "watchdog_config": str(config_path),
+        "orchestrator": orchestrator, "slots": {orchestrator: {"role": "orchestrator", "workspace": str(workspace)}},
+        "items": {},
+    })
+    atomic_json(state_path(job_file), {
+        "job_id": ident, "terminals": {orchestrator: args.terminal}, "contexts": {},
+        "assignments": {}, "verified": {}, "blocked": {},
+    })
+    return {"job_file": str(job_file), "watchdog_config": str(config_path)}
+
+
+class Job:
+    def __init__(self, path, *, runtime=None):
+        self.path = path
+        self.spec = JobSpec.load(path)
+        self.state = json.loads(state_path(path).read_text())
+        self.runtime = runtime if runtime is not None else Runtime(self.spec.config, self.spec.watchdog_config)
+        self.assignments = self.state["assignments"]
+        self.terminals = self.state["terminals"]
+        self.contexts = self.state["contexts"]
+        self.verified = self.state["verified"]
+        self.blocked = self.state["blocked"]
+        if (self.state["job_id"] != self.spec.job_id
+                or self.terminals.get(self.spec.orchestrator) != self.spec.config.orchestrator):
+            raise ValueError("Job manifest and ledger identities differ")
+
+    def save(self):
+        atomic_json(state_path(self.path), self.state)
+
+    def worker_event(self, name, action, terminal, **detail):
+        history = self.state.setdefault("worker_history", {}).setdefault(name, [])
+        history.append({"action": action, "terminal": terminal, **detail})
+        self.save()
+
+    def worker_history(self, name):
+        self.slot(name)
+        return {"worker": name, "terminal": self.terminals.get(name),
+                "events": self.state.get("worker_history", {}).get(name, []),
+                "assignments": {ident: {"item": record["item"], "resolution": record.get("resolution")}
+                                for ident, record in self.assignments.items() if record["worker"] == name}}
+
+    def start_watchdog(self):
+        result = self.runtime.ensure_watchdog()
+        deadline = time.monotonic() + 5
+        while result["state"] == "starting" and time.monotonic() < deadline:
+            time.sleep(0.2)
+            result = self.runtime.watchdog_status()
+        return result
+
+    def active(self):
+        return [record for record in self.assignments.values() if "resolution" not in record]
+
+    def slot(self, name):
+        slot = self.spec.slots[name]
+        if name == self.spec.orchestrator:
+            raise ValueError("Use a worker slot for this operation")
+        return slot
+
+    def free_slot(self, name):
+        slot = self.slot(name)
+        if any(record["worker"] == name for record in self.active()):
+            raise ValueError(f"Resolve the active assignment for {name} first")
+        return slot
+
+    def endpoint(self, name):
+        return Endpoint(name, self.terminals[name], self.spec.slots[name].role)
+
+    def verify_workspace(self, name, terminal):
+        _, worker = self.runtime.verify_route(self.spec.config.orchestrator, terminal)
+        if Path(worker["foreground"]["cwd"]).resolve() != self.spec.slots[name].workspace:
+            raise ValueError(f"{name} is outside its assigned workspace")
+        return worker
+
+    def bind(self, name, terminal):
+        slot = self.free_slot(name)
+        if terminal in self.terminals.values() and self.terminals.get(name) != terminal:
+            raise ValueError(f"Terminal {terminal} is already assigned to a different slot")
+        if name in self.terminals and self.terminals[name] != terminal:
+            raise ValueError(f"Release the current terminal for {name} before binding a replacement")
+        self.verify_workspace(name, terminal)
+        self.runtime.label_worker(self.spec.config.orchestrator, terminal, slot.role)
+        self.terminals[name] = terminal
+        self.worker_event(name, "bound", terminal)
+        return {"worker": name, "terminal": terminal}
+
+    def launch(self, name):
+        slot = self.free_slot(name)
+        if name in self.terminals or not slot.launch:
+            raise ValueError(f"{name} needs an unbound slot with an approved launch command")
+        if not slot.workspace.is_dir():
+            raise ValueError(f"Workspace for {name} does not exist")
+        stem = re.sub(r"[^a-z0-9_-]", "-", name.lower())[:22]
+        suffix = hashlib.sha256(f"{self.spec.config.run_id}/{name}".encode()).hexdigest()[:8]
+        terminal = self.runtime.launch_worker(self.spec.config.orchestrator,
+                                              f"{stem}-{suffix}", slot.workspace,
+                                              slot.launch, slot.role)
+        self.terminals[name] = terminal
+        self.worker_event(name, "launched", terminal)
+        return {"worker": name, "terminal": terminal}
+
+    def release(self, name):
+        self.free_slot(name)
+        terminal = self.terminals[name]
+        self.runtime.release_worker(self.spec.config.orchestrator, terminal)
+        del self.terminals[name]
+        self.contexts.pop(name, None)
+        self.worker_event(name, "released", terminal)
+        return {"released": name, "terminal": terminal}
+
+    def mark_context(self, name, item, evidence):
+        slot = self.free_slot(name)
+        if item and self.spec.items[item].role != slot.role:
+            raise ValueError(f"{name} and {item} have different roles")
+        self.require_quiet(name)
+        self.contexts[name] = {"item": item, "evidence": nonempty(evidence, "context evidence")}
+        self.worker_event(name, "context", self.terminals[name], **self.contexts[name])
+        return self.contexts[name]
+
+    def require_quiet(self, name):
+        terminal = self.verify_workspace(name, self.terminals[name])
+        status = terminal.get("status")
+        if (status.get("state") if isinstance(status, dict) else status) not in QUIET_STATES:
+            raise ValueError(f"{name} must be idle or done")
+
+    def reset(self, name, evidence):
+        slot = self.free_slot(name)
+        if not slot.reset:
+            raise ValueError(f"No approved reset command for {name}")
+        if self.contexts.get(name, {}).get("reset_pending"):
+            raise ValueError(f"Inspect the pending reset for {name} before recording its context")
+        self.require_quiet(name)
+        self.contexts[name] = {"reset_pending": True, "evidence": nonempty(evidence, "prompt evidence")}
+        self.worker_event(name, "reset requested", self.terminals[name], **self.contexts[name])
+        self.runtime.reset_worker(self.spec.config.orchestrator, self.terminals[name], slot.reset)
+        return self.contexts[name]
+
+    def eligibility(self, item_id, worker):
+        item = self.spec.items[item_id]
+        slot = self.spec.slots[worker]
+        if item.role != slot.role:
+            return "role mismatch"
+        if item_id in self.verified or item_id in self.blocked:
+            return "item already resolved or blocked"
+        if missing := [dep for dep in item.depends_on if dep not in self.verified]:
+            return "unverified dependencies: " + ", ".join(missing)
+        if paths := [str(path) for path in item.inputs if not path.exists()] + [
+                str(path) for path in item.skills if not path.is_file()]:
+            return "missing inputs: " + ", ".join(paths)
+        if worker not in self.terminals:
+            return "worker has no bound terminal"
+        context = self.contexts.get(worker)
+        if not context or context.get("reset_pending") or context.get("item") not in {None, item_id}:
+            return "worker context needs verification"
+        if item.writes and not slot.write_scope:
+            return "worker needs a recorded write scope"
+        active = self.active()
+        if self.spec.max_parallel is not None and len(active) >= self.spec.max_parallel:
+            return "job concurrency limit reached"
+        for record in active:
+            if record["item"] == item_id or record["worker"] == worker:
+                return "item or worker already has an active assignment"
+            if item.role == "integrator" and self.spec.items[record["item"]].role == "integrator":
+                return "another integration is active"
+            active_workspace = Path(record["workspace"])
+            if item.writes and record["writes"] and (slot.workspace.is_relative_to(active_workspace)
+                                                     or active_workspace.is_relative_to(slot.workspace)):
+                return f"active writer {record['worker']} overlaps the workspace"
+        return None
+
+    def dispatch(self, item_id, worker):
+        self.lint()
+        if reason := self.eligibility(item_id, worker):
+            raise ValueError(f"Cannot dispatch {item_id} to {worker}: {reason}")
+        if read_decision(self.spec.config):
+            raise ValueError("The watchdog has a terminal job decision")
+        if not self.runtime.watchdog_status()["ready"]:
+            raise ValueError("Start and verify the job watchdog before dispatch")
+        self.require_quiet(worker)
+        item, slot = self.spec.items[item_id], self.spec.slots[worker]
+        previous = next((record for record in reversed(self.assignments.values()) if record["item"] == item_id), None)
+        follows = parse_message(previous["report"]["text"]).message_id if previous and previous.get("report") else None
+        message_id = f"{item_id}-{uuid.uuid4().hex[:8]}"
+        dependencies = {dep: self.verified[dep]["evidence"] for dep in item.depends_on}
+        for dep, proof in dependencies.items():
+            if artifact := self.verified[dep].get("artifact"):
+                dependencies[dep] = f"{artifact}\n{proof}"
+        context = item.context
+        if item.inputs:
+            context += "\nInputs:\n" + "\n".join(map(str, item.inputs))
+        if previous:
+            context += "\nPrevious decision: " + previous["resolution"]["evidence"]
+        action = item.action
+        if item.writes:
+            action += "\nWrite scope: " + slot.write_scope
+        message = render_assignment(ASSIGNMENT_KINDS[item.role], job_id=self.spec.job_id, item_id=item_id,
+                                    message_id=message_id, sender=self.endpoint(self.spec.orchestrator),
+                                    recipient=self.endpoint(worker), job_file=self.path, plan=self.spec.plan,
+                                    core_id=self.spec.config.core_id, project=self.spec.config.cwd_prefix,
+                                    workspace=slot.workspace, context=context, action=action,
+                                    done_when=item.done_when, skills=list(item.skills),
+                                    dependencies=dependencies, follows=follows)
+        record = {"text": message, "item": item_id, "worker": worker,
+                  "workspace": str(slot.workspace), "writes": item.writes,
+                  "item_fingerprint": fingerprint(item), "slot_fingerprint": fingerprint(slot)}
+        self.assignments[message_id] = record
+        self.contexts[worker]["item"] = item_id
+        return self.deliver(record, quiet=True)
+
+    def deliver(self, record, *, quiet):
+        message = parse_message(record["text"])
+        for endpoint in (message.sender, message.recipient):
+            if endpoint != self.endpoint(endpoint.agent):
+                raise ValueError(f"The saved route for {endpoint.agent} has changed")
+        record["delivery"] = "uncertain"
+        self.save()
+        try:
+            result = self.runtime.send(message.sender.terminal, message.recipient.terminal, record["text"], quiet=quiet)
+        except DeliveryNotAttempted:
+            record["delivery"] = "rejected"
+            self.save()
+            raise
+        if type(result.get("turn")) is not int:
+            raise ValueError(f"Ambiguous delivery of {message.message_id}; inspect it before retrying")
+        record.update(delivery="sent", turn=result["turn"])
+        self.save()
+        return {"message_id": message.message_id, "turn": result["turn"]}
+
+    def report(self, ident, outcome):
+        assignment = self.assignments[ident]
+        text = render_report(assignment["text"], outcome)
+        if report := assignment.get("report"):
+            if report["text"] == text and report["delivery"] in {"sent", "observed"}:
+                return {"message_id": f"{ident}.report", "turn": report.get("turn"), "delivery": report["delivery"]}
+            raise ValueError(f"Report {ident}.report is already recorded; inspect its delivery before retrying")
+        if "resolution" in assignment:
+            raise ValueError(f"Assignment {ident} is closed")
+        report = {"text": text}
+        assignment["report"] = report
+        return self.deliver(report, quiet=False)
+
+    def message_record(self, ident):
+        if ident in self.assignments:
+            return self.assignments[ident], True
+        if not ident.endswith(".report"):
+            raise ValueError(f"Unknown message ID {ident}")
+        return self.assignments[ident.removesuffix(".report")]["report"], False
+
+    def recover_delivery(self, ident, disposition, evidence):
+        record, assignment = self.message_record(ident)
+        parent = record if assignment else self.assignments[ident.removesuffix(".report")]
+        if "resolution" in parent or record["delivery"] not in {"uncertain", "rejected"}:
+            raise ValueError(f"Delivery of {ident} is already resolved")
+        record["delivery_evidence"] = nonempty(evidence, "delivery evidence")
+        if disposition == "observed":
+            record["delivery"] = "observed"
+            self.save()
+            return {"message_id": ident, "delivery": "observed"}
+        if assignment:
+            if record.get("report"):
+                raise ValueError(f"Worker already reported for {ident}")
+            self.require_quiet(record["worker"])
+        return self.deliver(record, quiet=assignment)
+
+    def resolve(self, ident, decision, evidence, artifact, recovered, progress):
+        record = self.assignments[ident]
+        if "resolution" in record:
+            raise ValueError(f"Assignment {ident} is already resolved")
+        report = record.get("report", {})
+        if report.get("delivery") not in {"sent", "observed"} and not recovered:
+            raise ValueError("Verify the report delivery or supply --recovered with checkpoint evidence")
+        item_id = record["item"]
+        if decision == "verified":
+            self.lint()
+            artifact = nonempty(artifact, "verified artifact or exact revision")
+        resolution = {"decision": decision, "evidence": nonempty(evidence, "resolution evidence"),
+                      "artifact": artifact, "progress": progress or decision == "verified"}
+        record["resolution"] = resolution
+        if decision == "verified":
+            self.verified[item_id] = {**resolution, "assignment": ident}
+        elif decision == "blocked":
+            self.blocked[item_id] = resolution["evidence"]
+        self.save()
+        return {"item": item_id, **resolution}
+
+    def reopen(self, item_id, evidence):
+        self.spec.items[item_id]
+        evidence = nonempty(evidence, "reopening evidence")
+        affected = {item_id}
+        while True:
+            dependents = {ident for ident, item in self.spec.items.items() if affected.intersection(item.depends_on)}
+            if dependents <= affected:
+                break
+            affected.update(dependents)
+        if any(record["item"] in affected for record in self.active()):
+            raise ValueError("Resolve active assignments for affected items first")
+        for ident in affected:
+            self.verified.pop(ident, None)
+        self.blocked.pop(item_id, None)
+        self.state.setdefault("reopened", {})[item_id] = evidence
+        self.save()
+        return {"reopened": sorted(affected), "evidence": evidence}
+
+    def lint(self):
+        _, tasks, _ = self.plan_checklist()
+        if len(set(self.terminals.values())) != len(self.terminals):
+            raise ValueError("A terminal is bound to more than one slot")
+        for worker in self.terminals:
+            self.spec.slots[worker]
+        for record in self.active():
+            message = parse_message(record["text"])
+            if (record["item_fingerprint"] != fingerprint(self.spec.items[record["item"]])
+                    or record["slot_fingerprint"] != fingerprint(self.spec.slots[record["worker"]])
+                    or message.recipient != self.endpoint(record["worker"])
+                    or message.sender != self.endpoint(self.spec.orchestrator)):
+                raise ValueError(f"Manifest changed the scope of active assignment {message.message_id}")
+        for ident, verified in self.verified.items():
+            if self.assignments[verified["assignment"]]["item_fingerprint"] != fingerprint(self.spec.items[ident]):
+                raise ValueError(f"Reopen verified item {ident} before changing its definition")
+        return {"checklist": {"checked": sum(checked for _, _, checked in tasks), "total": len(tasks)},
+                "items": len(self.spec.items)}
+
+    def plan_checklist(self):
+        text = self.spec.plan.read_bytes().decode("utf-8")
+        lines = text.splitlines(keepends=True)
+        tasks = list(checklist_entries(text))
+        if not tasks:
+            raise ValueError("Add a Markdown checklist to the job plan")
+        links = {}
+        for index, column, checked in tasks:
+            if match := CHECKLIST_LINK.search(lines[index]):
+                item = match[1]
+                if item not in self.spec.items or item in links:
+                    raise ValueError(f"Unknown or repeated checklist link {item}")
+                links[item] = (index, column, checked)
+        return lines, tasks, links
+
+    def sync_checklist(self):
+        lines, _, links = self.plan_checklist()
+        changed = []
+        for item, (index, column, checked) in links.items():
+            verified = item in self.verified
+            if verified != checked:
+                line = lines[index]
+                lines[index] = line[:column] + ("x" if verified else " ") + line[column + 1:]
+                changed.append(item)
+        if changed:
+            atomic_text(self.spec.plan, "".join(lines), mode=stat.S_IMODE(self.spec.plan.stat().st_mode))
+        return {"updated": changed}
+
+    def status(self):
+        summary = self.lint()
+        observations = self.runtime.members()
+        ready, waiting = {}, {}
+        for ident, item in self.spec.items.items():
+            if ident in self.verified or ident in self.blocked:
+                continue
+            candidates = [worker for worker, slot in self.spec.slots.items() if slot.role == item.role]
+            for worker in candidates:
+                reason = self.eligibility(ident, worker)
+                observation = observations.get(self.terminals.get(worker))
+                if not reason and (not observation or observation.status not in QUIET_STATES):
+                    reason = "worker must be idle or done"
+                if reason:
+                    waiting.setdefault(ident, {})[worker] = reason
+                else:
+                    ready.setdefault(ident, []).append(worker)
+            if not candidates:
+                waiting[ident] = {"staffing": f"No {item.role} slot"}
+        stalled = {}
+        for record in self.assignments.values():
+            if resolution := record.get("resolution"):
+                ident = record["item"]
+                stalled[ident] = 0 if resolution["progress"] else stalled.get(ident, 0) + 1
+        return {**summary, "ready": ready, "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
+                "workers": {name: {"terminal": terminal, "context": self.contexts.get(name),
+                                   "status": observations[terminal].status if terminal in observations else "untracked"}
+                            for name, terminal in self.terminals.items()},
+                "unbound_slots": sorted(self.spec.slots.keys() - self.terminals.keys()),
+                "unrecorded_members": sorted(observations.keys() - set(self.terminals.values())),
+                "active": {ident: {"worker": record["worker"], "item": record["item"], "delivery": record["delivery"],
+                                   "report": record.get("report", {}).get("delivery")}
+                           for ident, record in self.assignments.items() if "resolution" not in record},
+                "stalled": {ident: count for ident, count in stalled.items() if count >= 2 and ident not in self.verified},
+                "watchdog": self.runtime.watchdog_status(), "decision": read_decision(self.spec.config)}
+
+    def decide(self, outcome, evidence):
+        if outcome == "complete":
+            self.lint()
+            if (not self.spec.items or self.active() or self.blocked
+                    or self.spec.items.keys() - self.verified.keys()):
+                raise ValueError("Verify all job items and resolve active assignments before completion")
+        write_decision(self.spec.config, outcome, evidence)
+        return {"decision": outcome}
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--job-file", required=True, type=Path)
+    commands = cli.add_subparsers(dest="command", required=True)
+
+    setup = commands.add_parser("init", help="Create a job manifest and watchdog config")
+    setup.add_argument("--id", required=True)
+    setup.add_argument("--project", type=Path, default=Path.cwd())
+    setup.add_argument("--plan", required=True, type=Path)
+    setup.add_argument("--orchestrator", required=True)
+    setup.add_argument("--terminal", required=True)
+    setup.add_argument("--watchdog-config", type=Path, help="Adopt an existing watchdog config")
+    commands.add_parser("lint", help="Validate the manifest, checklist, and active routes")
+    commands.add_parser("status", help="List ready work, slots, active handoffs, and watchdog state")
+    commands.add_parser("sync-checklist", help="Update checklist rows linked to manifest items")
+
+    watchdog = commands.add_parser("watchdog", help="Manage the job watchdog")
+    watchdog.add_argument("action", choices=["start", "status", "stop", "clear-block"])
+    bind = commands.add_parser("bind", help="Bind an approved existing terminal")
+    bind.add_argument("worker")
+    bind.add_argument("terminal")
+    worker_commands = {"launch": "Launch an approved worker slot", "release": "Release a reconciled worker slot",
+                       "reset": "Send an approved context reset", "context": "Record verified worker context",
+                       "worker": "Show worker context, assignments, and history"}
+    for action, help_text in worker_commands.items():
+        sub = commands.add_parser(action, help=help_text)
+        sub.add_argument("worker")
+        if action in {"reset", "context"}:
+            sub.add_argument("--evidence", required=True)
+        if action == "context":
+            group = sub.add_mutually_exclusive_group(required=True)
+            group.add_argument("--fresh", action="store_true")
+            group.add_argument("--item")
+
+    send = commands.add_parser("dispatch", help="Record, render, and send an eligible assignment")
+    send.add_argument("item")
+    send.add_argument("--to", required=True)
+    report = commands.add_parser("report", help="Record and send an assignment outcome")
+    report.add_argument("--assignment", required=True)
+    report.add_argument("--outcome-file", required=True, type=Path)
+    message = commands.add_parser("message", help="Show the original text for a message ID")
+    message.add_argument("message_id")
+    delivery = commands.add_parser("delivery", help="Recover an ambiguous or rejected delivery")
+    delivery.add_argument("message_id")
+    delivery.add_argument("disposition", choices=["observed", "retry"])
+    delivery.add_argument("--evidence", required=True)
+    resolve = commands.add_parser("resolve", help="Record a verified resolution or checkpoint")
+    resolve.add_argument("assignment")
+    resolve.add_argument("decision", choices=["verified", "retry", "blocked"])
+    resolve.add_argument("--evidence", required=True)
+    resolve.add_argument("--artifact")
+    resolve.add_argument("--recovered", action="store_true", help="Use a verified checkpoint instead of a delivered report")
+    resolve.add_argument("--progress", action="store_true", help="Record verified progress on an unresolved item")
+    reopen = commands.add_parser("reopen", help="Reopen an item and invalidate dependent evidence")
+    reopen.add_argument("item")
+    reopen.add_argument("--evidence", required=True)
+    for action in ("complete", "block"):
+        commands.add_parser(action).add_argument("--evidence", required=True)
+    return cli
+
+
+def execute(job, args):
+    match args.command:
+        case "lint":
+            return job.lint()
+        case "status":
+            return job.status()
+        case "sync-checklist":
+            return job.sync_checklist()
+        case "watchdog":
+            if args.action == "clear-block":
+                config = job.spec.config
+                with instance_lock(config.state):
+                    if read_decision(config) != "blocked":
+                        raise ValueError("No blocked decision for this run")
+                    config.completion.unlink()
+                return {"decision": "cleared"}
+            operation = {"start": job.start_watchdog, "status": job.runtime.watchdog_status,
+                         "stop": job.runtime.stop_watchdog}[args.action]
+            return operation()
+        case "bind":
+            return job.bind(args.worker, args.terminal)
+        case "launch":
+            return job.launch(args.worker)
+        case "release":
+            return job.release(args.worker)
+        case "context":
+            return job.mark_context(args.worker, args.item, args.evidence)
+        case "reset":
+            return job.reset(args.worker, args.evidence)
+        case "worker":
+            return job.worker_history(args.worker)
+        case "dispatch":
+            return job.dispatch(args.item, args.to)
+        case "report":
+            return job.report(args.assignment, args.outcome_file.read_text())
+        case "message":
+            return {"text": job.message_record(args.message_id)[0]["text"]}
+        case "delivery":
+            return job.recover_delivery(args.message_id, args.disposition, args.evidence)
+        case "resolve":
+            return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress)
+        case "reopen":
+            return job.reopen(args.item, args.evidence)
+        case "complete" | "block":
+            return job.decide({"complete": "complete", "block": "blocked"}[args.command], args.evidence)
+
+
+def main():
+    args = parser().parse_args()
+    path = args.job_file.resolve()
+    try:
+        with instance_lock(state_path(path), owner="job command"):
+            result = init(args, path) if args.command == "init" else execute(Job(path), args)
+        print(json.dumps(result, indent=2))
+        return 0
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as exc:
+        print(f"hc job: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

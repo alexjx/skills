@@ -1,13 +1,5 @@
-# Local agents in herdr-core
+# Local Herdr routing
 
-Find candidates with `hc ls --json`. In the plan, record the job ID, confirmed role-to-terminal map, `core.id` from `hc server status --json`, and a canonical project prefix covering the assigned workspaces. The job ID and addresses distinguish jobs sharing a prefix.
+The [job CLI](job-schema.md#job-cli) verifies the recorded core, local terminal IDs, live foreground directories, and permitted status before sending. It supplies the recorded sender ID and checks for a delivery turn. Jobs with a project prefix require both working directories to be inside that prefix. Legacy watchdog configurations require an exact working-directory match.
 
-## Verify locality before delivery
-
-1. Match the live `core.id` to the recorded core. Use `hc get --json` to verify each explicit address and `state: live`.
-2. Canonicalize both live `foreground.cwd` values and the watchdog's project prefix. Each directory must be the prefix or a descendant by path component. For legacy jobs without a prefix, require both directories to match exactly.
-3. For each send or retry, supply the verified sender as `HC_TERMINAL_ID` on the `hc send` invocation and check delivery. If the route cannot be verified, keep delivery pending and report the blocker locally.
-
-## Distinguish caller from recipient
-
-The orchestrator uses the confirmed role map. The worker reports from `To` back to `From` using the supplied command. An inherited `HC_TERMINAL_ID` can belong to another panel. Use the assigned workspace for task commands.
+Use the stored assignment or report ID for delivery recovery. Read the destination terminal or verify a checkpoint before recording receipt or attempting a retry. The CLI preserves unresolved delivery for inspection.

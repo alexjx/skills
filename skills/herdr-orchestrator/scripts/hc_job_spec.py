@@ -1,0 +1,192 @@
+"""Validate a Herdr job's approved slots and work items."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
+import json
+from pathlib import Path
+import re
+
+from hc_watchdog import Config
+
+
+ROLES = {"orchestrator", "planner", "designer", "coder", "reviewer", "integrator"}
+WRITING_ROLES = {"coder", "integrator"}
+TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def token(value, label) -> str:
+    if not isinstance(value, str) or not TOKEN.fullmatch(value):
+        raise ValueError(f"{label} must be a simple ID of up to 64 characters")
+    return value
+
+
+def nonempty(value, label) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be a nonempty string")
+    return value
+
+
+def object_fields(value, label, *, required, optional=()):
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object")
+    missing = required - value.keys()
+    unknown = value.keys() - required - set(optional)
+    if missing:
+        raise ValueError(f"{label} is missing: {', '.join(sorted(missing))}")
+    if unknown:
+        raise ValueError(f"Unknown fields in {label}: {', '.join(sorted(unknown))}")
+    return value
+
+
+def absolute_path(value, label):
+    path = Path(nonempty(value, label))
+    if not path.is_absolute():
+        raise ValueError(f"{label} must be an absolute path")
+    return path.resolve()
+
+
+def read_list(value, label):
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be an array")
+    return value
+
+
+def read_role(value, label):
+    role = nonempty(value, label)
+    if role not in ROLES:
+        raise ValueError(f"Unknown {label}: {role}")
+    return role
+
+
+@dataclass(frozen=True)
+class Slot:
+    role: str
+    workspace: Path
+    launch: list[str] | None
+    reset: str | None
+    write_scope: str
+
+    @classmethod
+    def parse(cls, value, slot_id, project):
+        label = f"slot {slot_id}"
+        raw = object_fields(value, label, required={"role", "workspace"},
+                            optional={"launch", "reset", "write_scope"})
+        role = read_role(raw["role"], f"{label} role")
+        workspace = absolute_path(raw["workspace"], f"{label} workspace")
+        if not workspace.is_relative_to(project):
+            raise ValueError(f"{label} workspace is outside the project")
+
+        launch = raw.get("launch")
+        if launch is not None:
+            launch = read_list(launch, f"{label} launch")
+            if not launch or any(not isinstance(arg, str) or "\0" in arg for arg in launch):
+                raise ValueError(f"{label} launch must contain a command and string arguments")
+            nonempty(launch[0], f"{label} launch command")
+
+        reset = raw.get("reset")
+        if reset is not None and reset not in ("/new", "/clear"):
+            raise ValueError(f"{label} reset must be /new or /clear")
+
+        write_scope = raw.get("write_scope", "")
+        if not isinstance(write_scope, str) or "\0" in write_scope:
+            raise ValueError(f"{label} write_scope must be a string")
+        return cls(role, workspace, launch, reset, write_scope.strip())
+
+
+@dataclass(frozen=True)
+class Item:
+    role: str
+    depends_on: tuple[str, ...]
+    inputs: tuple[Path, ...]
+    skills: tuple[Path, ...]
+    context: str
+    action: str
+    done_when: str
+    writes: bool
+
+    @classmethod
+    def parse(cls, value, item_id):
+        label = f"item {item_id}"
+        raw = object_fields(value, label, required={"role", "context", "action", "done_when"},
+                            optional={"depends_on", "inputs", "skills", "writes"})
+        role = read_role(raw["role"], f"{label} role")
+        depends_on = tuple(token(dep, f"{label} dependency")
+                           for dep in read_list(raw.get("depends_on", []), f"{label} depends_on"))
+        if len(depends_on) != len(set(depends_on)):
+            raise ValueError(f"{label} has duplicate dependencies")
+        inputs = tuple(absolute_path(path, f"{label} input")
+                       for path in read_list(raw.get("inputs", []), f"{label} inputs"))
+        skills = tuple(absolute_path(path, f"{label} skill")
+                       for path in read_list(raw.get("skills", []), f"{label} skills"))
+        writes = raw.get("writes", role in WRITING_ROLES)
+        if type(writes) is not bool:
+            raise ValueError(f"{label} writes must be a boolean")
+        if role == "orchestrator":
+            raise ValueError(f"{label} must assign a worker role")
+        return cls(role, depends_on, inputs, skills,
+                   nonempty(raw["context"], f"{label} context"),
+                   nonempty(raw["action"], f"{label} action"),
+                   nonempty(raw["done_when"], f"{label} done_when"), writes)
+
+
+def unique_object(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError(f"Duplicate manifest field: {key}")
+        values[key] = value
+    return values
+
+
+@dataclass(frozen=True)
+class JobSpec:
+    job_id: str
+    project: Path
+    plan: Path
+    watchdog_config: Path
+    config: Config
+    orchestrator: str
+    slots: dict[str, Slot]
+    items: dict[str, Item]
+    max_parallel: int | None = None
+
+    @classmethod
+    def load(cls, path: Path) -> JobSpec:
+        raw = object_fields(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object),
+                            "job manifest", required={"job_id", "project", "plan", "watchdog_config",
+                                                      "orchestrator", "slots", "items"}, optional={"max_parallel"})
+        job_id = token(raw["job_id"], "job_id")
+        project = absolute_path(raw["project"], "project")
+        plan = absolute_path(raw["plan"], "plan")
+        if plan == project or not plan.is_relative_to(project) or not plan.is_file():
+            raise ValueError("plan must be an existing file inside the project")
+
+        watchdog_config = absolute_path(raw["watchdog_config"], "watchdog_config")
+        config = Config.load(watchdog_config)
+        if config.plan != plan:
+            raise ValueError("Watchdog config and manifest must use the same plan")
+        if config.cwd_prefix is not None and config.cwd_prefix != project:
+            raise ValueError("Watchdog config cwd_prefix must match the manifest project")
+
+        orchestrator = token(raw["orchestrator"], "orchestrator")
+        if not isinstance(raw["slots"], dict) or not isinstance(raw["items"], dict):
+            raise ValueError("slots and items must be objects keyed by ID")
+        slots = {token(ident, "slot ID"): Slot.parse(value, ident, project)
+                 for ident, value in raw["slots"].items()}
+        if {ident for ident, slot in slots.items() if slot.role == "orchestrator"} != {orchestrator}:
+            raise ValueError("The manifest must name exactly one orchestrator slot")
+        items = {token(ident, "item ID"): Item.parse(value, ident) for ident, value in raw["items"].items()}
+
+        for ident, item in items.items():
+            if missing := set(item.depends_on) - items.keys():
+                raise ValueError(f"item {ident} has unknown dependencies: {', '.join(sorted(missing))}")
+        try:
+            TopologicalSorter({ident: item.depends_on for ident, item in items.items()}).prepare()
+        except CycleError as exc:
+            raise ValueError(f"Item dependency cycle: {' -> '.join(exc.args[1])}") from exc
+
+        max_parallel = raw.get("max_parallel")
+        if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
+            raise ValueError("max_parallel must be a positive integer")
+        return cls(job_id, project, plan, watchdog_config, config, orchestrator, slots, items, max_parallel)

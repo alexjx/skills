@@ -29,6 +29,7 @@ NOTIFIABLE_STATES = QUIET_STATES | WORKING_STATES
 TERMINAL_ID = re.compile(r"t[0-9a-z]+")
 ROLE_LABEL = "watchdog-role"
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
+DEFAULT_COMMAND_TIMEOUT = 75
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
 PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 ORCHESTRATOR_HISTORY_LINES = 100
@@ -88,18 +89,23 @@ def log_agents(snapshot, previous, orchestrator):
     emit("Agents" if previous is None else "Changes", summary, rows=sorted(groups.items()))
 
 
-def atomic_json(path: Path, value):
+def atomic_text(path: Path, text, *, mode=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(value, stream, allow_nan=False)
-            stream.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def atomic_json(path: Path, value):
+    atomic_text(path, json.dumps(value, allow_nan=False) + "\n")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,7 +121,7 @@ class Config:
     poll_seconds: float = 10
     idle_seconds: float = 60
     cooldown_seconds: float = 300
-    command_timeout: float = 75
+    command_timeout: float = DEFAULT_COMMAND_TIMEOUT
     max_reminders: int = 3
     max_runtime_seconds: float = 86400
     cwd_prefix: Path | None = None
@@ -181,12 +187,9 @@ class Config:
         return hashlib.sha256(json.dumps(raw, default=str, sort_keys=True).encode()).hexdigest()
 
 
-def checked_plan(path):
-    data = path.read_bytes()
-    text = data.decode("utf-8")
-    tasks = []
+def checklist_entries(text):
     fence = None
-    for line in text.splitlines():
+    for index, line in enumerate(text.splitlines()):
         match = re.match(r"^\s*(`{3,}|~{3,})", line)
         if match:
             marker = match[1]
@@ -198,7 +201,16 @@ def checked_plan(path):
         if fence is None:
             match = re.match(r"^\s*[-*+]\s+\[([ xX])\](?:\s|$)", line)
             if match:
-                tasks.append(match[1].lower() == "x")
+                yield index, match.start(1), match[1].lower() == "x"
+
+
+def checklist_status(text):
+    return [checked for _, _, checked in checklist_entries(text)]
+
+
+def checked_plan(path):
+    data = path.read_bytes()
+    tasks = checklist_status(data.decode("utf-8"))
     if not tasks or not all(tasks):
         raise ValueError("Plan must contain a nonempty, fully checked Markdown checklist")
     return hashlib.sha256(data).hexdigest()
@@ -229,13 +241,13 @@ def read_decision(cfg):
 
 
 @contextlib.contextmanager
-def instance_lock(state):
+def instance_lock(state, *, owner="watchdog"):
     state.parent.mkdir(parents=True, exist_ok=True)
     with Path(str(state) + ".lock").open("a") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("Another watchdog owns this state file") from exc
+            raise RuntimeError(f"Another {owner} owns this state file") from exc
         try:
             yield
         finally:
@@ -302,48 +314,65 @@ class StatusGate:
         return now - self.since >= self.duration
 
 
+def hc_call(args, *, timeout=DEFAULT_COMMAND_TIMEOUT, request=None, caller=None):
+    input_text = json.dumps(request) + "\n" if request is not None else None
+    env = {**os.environ, "HC_TERMINAL_ID": caller} if caller is not None else None
+    try:
+        result = subprocess.run(["hc", *args], input=input_text, capture_output=True, text=True,
+                                timeout=timeout, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise subprocess.TimeoutExpired(f"hc {args[0]}", exc.timeout) from exc
+    if result.returncode:
+        stderr = result.stderr.strip()
+        try:
+            error = json.loads(stderr)["error"]
+            detail = str(error["message"])
+            if hint := error.get("hint"):
+                detail += f" | {hint}"
+        except (ValueError, TypeError, KeyError):
+            detail = stderr
+        detail = f"hc {args[0]} exited {result.returncode} | {detail[:1000]}"
+        if args[0] == "send" and result.returncode in {3, 9, 10, 11}:
+            # herdr-core rejects missing, blocked, mismatched, and finished targets before typing.
+            raise DeliveryNotAttempted(detail)
+        raise RuntimeError(detail)
+    response = json.loads(result.stdout)
+    if request is None:
+        return response
+    if isinstance(response, dict) and response.get("id") == request["id"]:
+        if "result" in response:
+            return response["result"]
+        error = response.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            raise RuntimeError(f"{request['method']} failed | {error['message']}")
+    raise ValueError(f"Unsupported hc response for {request['method']}")
+
+
+def core_id(server):
+    core = server.get("core") if isinstance(server, dict) else None
+    ident = core.get("id") if isinstance(core, dict) else None
+    if not isinstance(ident, str) or not ident:
+        raise RuntimeError("hc core identity changed or is unavailable")
+    return ident
+
+
+def local_directories(prefix, *directories):
+    if prefix is None:
+        return all(directory == directories[0] for directory in directories)
+    return all(directory.is_relative_to(prefix) for directory in directories)
+
+
 class HC:
     def __init__(self, cfg):
         self.cfg = cfg
         self.versions = {}
         self.roles = {}
 
-    def call(self, args, *, request=None):
-        input_text = json.dumps(request) + "\n" if request is not None else None
-        try:
-            result = subprocess.run(["hc", *args], input=input_text, capture_output=True, text=True,
-                                    timeout=self.cfg.command_timeout, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise subprocess.TimeoutExpired(f"hc {args[0]}", exc.timeout) from exc
-        if result.returncode:
-            stderr = result.stderr.strip()
-            try:
-                error = json.loads(stderr)["error"]
-                detail = str(error["message"])
-                if hint := error.get("hint"):
-                    detail += f" | {hint}"
-            except (ValueError, TypeError, KeyError):
-                detail = stderr
-            detail = f"hc {args[0]} exited {result.returncode} | {detail[:1000]}"
-            if args[0] == "send" and result.returncode in {3, 9, 10, 11}:
-                # herdr-core rejects missing, blocked, mismatched, and finished targets before typing.
-                raise DeliveryNotAttempted(detail)
-            raise RuntimeError(detail)
-        response = json.loads(result.stdout)
-        if request is None:
-            return response
-        if isinstance(response, dict) and response.get("id") == request["id"]:
-            if "result" in response:
-                return response["result"]
-            error = response.get("error")
-            if isinstance(error, dict) and error.get("message"):
-                raise RuntimeError(f"{request['method']} failed | {error['message']}")
-        raise ValueError(f"Unsupported hc response for {request['method']}")
+    def call(self, args, *, request=None, caller=None):
+        return hc_call(args, timeout=self.cfg.command_timeout, request=request, caller=caller)
 
     def verify_core(self):
-        server = self.call(["server", "status", "--json"])
-        if (not isinstance(server, dict) or not isinstance(server.get("core"), dict)
-                or server["core"].get("id") != self.cfg.core_id):
+        if core_id(self.call(["server", "status", "--json"])) != self.cfg.core_id:
             raise RuntimeError("hc core identity changed or is unavailable")
 
     def observed_role(self, ident, labels):
@@ -358,14 +387,8 @@ class HC:
         self.verify_core()
         # hc ls omits terminal labels. Fetch the full records in one request.
         key, value = self.cfg.label.split("=", 1)
-        data = self.call(["connect", "--json"], request={
-            "jsonrpc": "2.0", "id": 1, "method": "terminal.list",
-            "params": {"all": True, "labels": {key: value}},
-        })
-        if not isinstance(data, dict) or not isinstance(data.get("terminals"), list):
-            raise ValueError("Unsupported hc terminal list")
         snapshot = {}
-        for entry in data["terminals"]:
+        for entry in self.list_terminals(labels={key: value}):
             ident = entry.get("address") if isinstance(entry, dict) else None
             if not isinstance(ident, str) or not TERMINAL_ID.fullmatch(ident):
                 raise ValueError("Invalid hc terminal record")
@@ -391,6 +414,15 @@ class HC:
                 snapshot[ident] = AgentObservation("missing", role)
         self.roles = {ident: agent.role for ident, agent in snapshot.items()}
         return snapshot
+
+    def list_terminals(self, *, labels=None):
+        data = self.call(["connect", "--json"], request={
+            "jsonrpc": "2.0", "id": 1, "method": "terminal.list",
+            "params": {"all": True, "labels": labels or {}},
+        })
+        if not isinstance(data, dict) or not isinstance(data.get("terminals"), list):
+            raise ValueError("Unsupported hc terminal list")
+        return data["terminals"]
 
     @staticmethod
     def live_directory(terminal, expected_id):
@@ -439,10 +471,7 @@ class HC:
         recipient = self.cfg.orchestrator
         target = self.call(["get", "--json", recipient])
         target_cwd = self.live_directory(target, recipient)
-        prefix = self.cfg.cwd_prefix
-        local = (sender_cwd == target_cwd if prefix is None else
-                 sender_cwd.is_relative_to(prefix) and target_cwd.is_relative_to(prefix))
-        if not local:
+        if not local_directories(self.cfg.cwd_prefix, sender_cwd, target_cwd):
             raise RuntimeError(f"Orchestrator {recipient} is outside the watchdog's directory scope")
         status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status

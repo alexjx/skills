@@ -1,90 +1,84 @@
-# Workflow and messages
+# Job manifest and ledger
 
-Keep one job ID across phases. Use the item ID to identify work and the message ID to identify a dispatch or report.
+## Job CLI
 
-## Shared message header
+Use the script in this skill's `scripts/` directory. In the examples below, `job` stands for this command with the absolute path to the job manifest.
 
-Use this header, a blank line, and the message body.
-
-```text
-Type: <intent, such as IMPLEMENTATION_TASK or REVIEW_REQUEST>
-Subject: <short action or outcome>
-Job/item: <job-id/item-id>
-Message ID: <unique ID, reused for delivery retries>
-From: <Agent ID> | <hc terminal ID> | <active role>
-To: <Agent ID> | <hc terminal ID> | <receiving role>
+```sh
+uv run --no-project /abs/skills/herdr-orchestrator/scripts/hc_job.py --job-file /project/.agents/tasks/job-42/job.json
 ```
 
-## Assignment
+Create the Markdown plan in the project, then run:
 
-Send essential context inline. For complex design or large artifacts, give an accessible in-tree path, section, and revision. For code, give the worktree and exact starting revision. Resolve missing dependencies before dispatch.
-
-Copy this body beneath the header. Fill in the task details, paths, and reply fields. Leave only `<outcome>` for the worker. Include the reading and reply instructions in every assignment, including follow-ups.
-
-```text
-Herdr core: <core.id>
-Project prefix: <canonical absolute project directory>
-Workspace: <task working directory, when needed>
-Job plan: <absolute path to the job plan and checklist>
-
-Read first: Read <absolute path to herdr-orchestrator/SKILL.md> and <required task skill paths>. Read the output of hc --skill. Reply BLOCKED if required reading is unavailable.
-Context: <essential decisions, input version or checkpoint, and any exact file or section needed>
-Action: <what to do next and the permitted write scope>
-Done when: <expected result and checks or evidence>
-
-Required final action: Verify the route within Herdr core and Project prefix. Fill in <outcome> with the result, revision or artifact, checks, and Skills read. Start a blocker with BLOCKED and name the obstacle and missing input. Run this command even if no changes were needed. Confirm the JSON returns a delivery turn before ending your turn.
-
-env HC_TERMINAL_ID=<worker terminal ID> hc send --json <return terminal ID> "$(cat <<'HERDR_REPORT'
-Type: WORKER_OUTCOME
-Subject: <item> outcome
-Job/item: <job-id/item-id>
-Message ID: <assignment message ID>.report
-In response to: <assignment message ID>
-From: <worker Agent ID> | <worker terminal ID> | <role>
-To: <orchestrator Agent ID> | <return terminal ID> | orchestrator
-
-<outcome>
-HERDR_REPORT
-)"
+```sh
+job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md --orchestrator lead --terminal t58
+job lint
+job watchdog start
+job watchdog status
 ```
 
-For legacy exact-directory scope, state that requirement in the reply instructions.
+`init` captures the live Herdr core and orchestrator workspace and creates the watchdog configuration and job ledger beside the manifest. Keep the manifest and ledger outside worker write scopes. Use `status` to see workers, ready items and their eligible slots, blockers, active assignments, and watchdog readiness. Use `hc ls --json` to discover terminal IDs. The [routing checks](local-agents.md) run on delivery.
 
-## Worker outcome
+For an existing Markdown job, resolve outstanding legacy handoffs using their original messages and artifacts before switching to the ledger. Pass the existing config to `init --watchdog-config` to reuse its watchdog and retain its run ID and decision history. Enter remaining items in the manifest and carry forward previously verified artifacts as inputs. Keep the prior records with the plan.
 
-Use the reply command after [verifying the route](local-agents.md#verify-locality-before-delivery). Summarize the result, exact base/head or artifact version, checks, and limitations. For reviews, include the decision and findings. For `BLOCKED`, distinguish completed work from pending work and name the input or decision needed. List the skills actually read, including `hc --skill`, under `Skills read`.
+## Manifest
 
-## Handoff rules
+Add only agreed slots and work items to the JSON created by `init`. The slot and item keys are stable identifiers. Here is an example of the `slots`, `items`, and optional `max_parallel` fields.
 
-Only the orchestrator assigns work. Workers send one outcome or blocker to the orchestrator and leave dispatch and corrections to that role. Skip acknowledgements, routine progress reports, worker-to-worker messages, and worker-dispatched subagents.
+```json
+{
+  "max_parallel": 2,
+  "slots": {
+    "lead": {"role": "orchestrator", "workspace": "/project"},
+    "coder-1": {
+      "role": "coder",
+      "workspace": "/project/worktrees/coder-1",
+      "launch": ["codex", "--no-daemon"],
+      "reset": "/new",
+      "write_scope": "src/cache and its tests"
+    },
+    "reviewer-1": {"role": "reviewer", "workspace": "/project/worktrees/review"}
+  },
+  "items": {
+    "cache-implementation": {
+      "role": "coder",
+      "context": "Apply the approved cache design from the recorded starting revision.",
+      "inputs": ["/project/.agents/tasks/job-42/design.md"],
+      "action": "Implement the cache change in the assigned worktree.",
+      "done_when": "Report the candidate commit and test results."
+    },
+    "cache-review": {
+      "role": "reviewer",
+      "depends_on": ["cache-implementation"],
+      "context": "Check the design and acceptance criteria in the job plan.",
+      "action": "Review the exact recorded candidate.",
+      "done_when": "Report the reviewed revision, decision, and findings."
+    }
+  }
+}
+```
 
-1. **Record and send.** Record the assignment ID, owner, inputs, and expected result in the plan and set the [worker's active assignment](workers.md#track-work-per-worker). Retain the message, [verify locality](local-agents.md#verify-locality-before-delivery), send, and check delivery.
-2. **Verify and close.** Match sender, job/item, and `In response to`. Verify the result version, checks, and `Skills read`. Record the report once. Resolve handoff and write ownership before clearing the active assignment. Leave blocked work unchecked and missing or uncertain reports pending.
-3. **Continue.** [Dispatch ready work](../SKILL.md#dispatch-ready-work) after the handoff. Request missing evidence before dependent work. Give any follow-up a new message ID and cite the outcome or decision it follows.
+Use `depends_on` for required predecessors. The script checks dependencies, path availability, bound roles, worker context, active write workspaces, and concurrency at dispatch. It copies verified dependency artifacts and evidence into assignments. Use `inputs` for required paths and `skills` for absolute paths to required readings. `writes` defaults to true for coder and integrator items. Set it explicitly for other items that need a write scope. Keep concurrent writers in separate worktrees under the project prefix. Integration runs one item at a time.
 
-Inspect failed or uncertain delivery before retrying the same message ID and content. If the route is unavailable, surface the blocker in the current session and keep the handoff pending.
+To let the ledger update a Markdown checklist row, append `<!-- hc:item cache-implementation -->` to the row. Run `job sync-checklist` when the plan is available for editing. It updates linked checkboxes from verified items. Record evidence for unlinked acceptance steps in the plan.
+
+## Handoffs and recovery
+
+- Use `job dispatch cache-implementation --to coder-1` to record and send the assignment. The message includes the plan, required readings, context, acceptance criteria, and an exact reply command. The script persists the message before delivery.
+- Workers run the supplied `report` command with their outcome file. Use `job message ASSIGNMENT_ID.report` to inspect the saved outcome. Check its artifacts, exact revision, checks, and skills read before resolving it.
+- Run `job resolve ASSIGNMENT_ID verified --artifact 'exact revision or artifact path' --evidence 'verification performed'`. Use `retry` or `blocked` for unresolved work. Use `--progress` when evidence shows progress during an unresolved round. Use `--recovered` after verifying a checkpoint and resolving the handoff when the original report is unavailable.
+- When delivery is ambiguous, inspect the receiving terminal and saved message. Use `job delivery MESSAGE_ID observed --evidence 'receipt evidence'` after confirming receipt, or `job delivery MESSAGE_ID retry --evidence 'inspection showing no delivery'` after confirming it did not arrive. The tool reuses the saved message and ID. Resolve any active assignment before replacing its worker.
+- Use `job reopen ITEM --evidence 'reason'` to clear a blocker or invalidate prior verification and dependent items. Use `status` after each report or recovery to refill eligible slots. The `stalled` field identifies items with at least two unresolved attempts without recorded progress.
 
 ## Role execution
 
-When roles share an agent, record local deliverables against the same criteria as delegated work.
-
 | Role | Responsibility and outcome |
 | --- | --- |
-| Orchestrator | Manage dependencies, blockers, and the checklist. Give reviewers the goal, criteria, plan, design, exact candidate, and evidence. |
-| Planner | Read the request and repository context. Define tasks, order, dependencies, and acceptance checks. Surface unresolved choices. |
-| Designer | Personally read relevant docs and code and make all design edits. Cover data flow, boundaries, interfaces, and failures. Resolve design blockers before coding. |
-| Coder | Verify the starting revision. Implement assigned code and tests in scope, surface design gaps, run checks, and commit as authorized. Report the candidate and evidence. |
-| Reviewer | Check the exact candidate against the criteria. Return or record the decision and evidence. Route findings through the orchestrator to the designer, coder, or planner. |
-| Integrator | Integrate approved heads, record source and result revisions, and verify the result. Report unblocked work and escalate unclear conflicts. |
+| Orchestrator | Own dispatch, dependencies, blockers, and delivery. Give reviewers the criteria, plan, design, candidate, and verification evidence. |
+| Planner | Personally read the request and repository context. Author and revise the plan, sequence, dependencies, and acceptance checks. |
+| Designer | Personally inspect the relevant documents and code. Decide, author, and revise the design, including interfaces, data flow, and failure behavior. |
+| Coder | Verify the starting revision and plan and design inputs. Implement within scope, run checks, and report the candidate. Route design gaps back through the orchestrator. |
+| Reviewer | Check the exact candidate against the criteria and report the decision and findings. |
+| Integrator | Integrate approved heads, verify the result, and report source and result revisions. Escalate conflicts that require a design or product decision. |
 
-Use the existing workspace for a solo writer and separate writable worktrees for concurrent writers. On corrections, start from the prior candidate head and review the full diff from the original base. The integration owner writes the integration branch, serializes integrations, and reviews conflict resolutions that change behavior.
-
-## Tracking and recovery
-
-On resume, match messages to the recorded job, sender, route, round, and artifact version. Reconcile worker records, checklist, and checkpoints against artifacts and history. Skip handled message IDs. Resolve delivery and write ownership before replacing a worker or replaying work. Keep shared artifacts in the in-tree task directory and link absolute paths.
-
-## Progress and repetition
-
-Honor user budgets. Count progress when evidence closes an item, failing checks decrease without new failures, or diagnostics identify a cause or viable approach. Track finding IDs and exclude duplicate messages from round counts.
-
-After two rounds without progress, inspect prior attempts and the root cause. Try a different justified approach or report `BLOCKED` with findings, rounds or revisions, attempts, and the decision needed.
+Workers send one outcome or blocker per assignment. The orchestrator routes all corrections and dependencies. For code corrections, start from the prior candidate head and review the full diff from the original base.

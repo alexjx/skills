@@ -176,7 +176,15 @@ def run():
     working_config = SCRATCH / "working-config.json"
     working_config.write_text(json.dumps(working_cfg))
     working_start = len(received.read_bytes())
+    report = f'<hc from="{agents[1]} worker">Review is ready</hc>'
+    hc("send", "--if", "working", agents[0], report)
+    assert f"› {report}" in hc("read", "--json", agents[0])["text"]
     working_watcher = launch("working-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(working_config)])
+    hc("wait", working_watcher, "--timeout", "4")
+    working_state = json.loads(Path(working_cfg["state"]).read_text())
+    assert working_state["working_reminders"] == 0 and not working_state["working_reminder_attempted"], working_state
+    for message in ["Check the plan", "Review the diff", "Run the tests"]:
+        hc("send", "--if", "working", agents[0], message)
     hc("wait", agents[0], "--output", "WATCHDOG_WORKING_REMINDER_RECEIVED", "--timeout", "10")
     working_notice = b"Type: WATCHDOG_ORCHESTRATOR_WORKING"
     idle_notice = b"Type: WATCHDOG_RECONCILE"
@@ -242,7 +250,8 @@ def run():
                       "checks": ["isolated core", "OSC idle states", "background launch", "self excluded",
                                  "role counts reflect working, blocked, done, and finished terminals",
                                  "stale signal ignored", "conditional reminder delivered", "unchecked plan rejected",
-                                 "working reminder delivered once with both agents working",
+                                 "recent hc-tagged message defers the working steer",
+                                 "working reminder delivered once after the tag ages out, with both agents working",
                                  "same watchdog reconciles after the orchestrator yields and the worker exits",
                                  "completion stops watchdog while orchestrator is working", "one reminder only", "working worker suppresses reminder", "duplicate instance refused", "done counts as idle", "done orchestrator receives reminder",
                                  "blocked status keeps watchdog running", "explicit human blocker stops watchdog", "recorded block clears on resume",

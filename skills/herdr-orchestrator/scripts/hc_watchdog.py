@@ -31,6 +31,8 @@ ROLE_LABEL = "watchdog-role"
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
 PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
+ORCHESTRATOR_HISTORY_LINES = 100
+RECENT_ORCHESTRATOR_MESSAGES = 3
 
 
 class DeliveryNotAttempted(RuntimeError):
@@ -401,6 +403,25 @@ class HC:
             raise RuntimeError(f"Current working directory unavailable for {expected_id}")
         return Path(cwd).resolve()
 
+    def has_recent_hc_message(self):
+        result = self.call(["read", "--json", "--lines", str(ORCHESTRATOR_HISTORY_LINES),
+                            self.cfg.orchestrator])
+        if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+            raise ValueError("Unsupported hc terminal read")
+
+        prompts = 0
+        for line in reversed(result["text"].splitlines()):
+            message = line.lstrip()
+            if message.startswith(("›", "❯")):
+                message = message[1:].lstrip()
+                if message:
+                    prompts += 1
+            if message.startswith("<hc"):
+                return True
+            if prompts == RECENT_ORCHESTRATOR_MESSAGES:
+                break
+        return False
+
     def send(self, message, *, statuses=QUIET_STATES):
         try:
             route = self.delivery_route(statuses)
@@ -435,6 +456,7 @@ class HC:
 class Engine:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.client = HC(cfg)
         self.state = load_state(cfg)
         self.state["outcome"] = "monitoring"
         self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, INACTIVE_STATES)
@@ -481,6 +503,8 @@ class Engine:
         if self.notify_worker_errors(snapshot, send):
             return "sent"
         if working_ready and not self.state["working_reminder_attempted"]:
+            if self.client.has_recent_hc_message():
+                return "monitoring"
             return self.remind_working(send)
         if (self.state["working_reminder_attempted"]
                 and orchestrator_status in {"idle", "done", "changed", "blocked", "error"}):
@@ -615,7 +639,8 @@ def run(cfg):
     for sig in [signal.SIGTERM, signal.SIGINT, signal.SIGHUP]:
         signal.signal(sig, request_stop)
     with instance_lock(cfg.state):
-        engine, client = Engine(cfg), HC(cfg)
+        engine = Engine(cfg)
+        client = engine.client
         engine.save()
         started = time.monotonic()
         last_snapshot = None

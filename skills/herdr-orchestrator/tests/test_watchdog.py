@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
@@ -100,8 +101,33 @@ class GateTests(unittest.TestCase):
         self.assertFalse(self.gate.observe({}, 310))
 
 
+class RecentMessageTests(unittest.TestCase):
+    def test_detects_tagged_messages_among_the_last_three_prompts(self):
+        report = '<hc from="t2 worker">Review complete</hc>'
+        client = w.HC(SimpleNamespace(orchestrator="t1"))
+        for text, expected in [
+            (f"  {report}\nWorking", True),
+            (f"  ❯ {report}\n› Check the plan\n› Review the diff\n❯  \n", True),
+            (f"› {report}\n❯ Check the plan\n› Review the diff\n› Run the tests", False),
+            (f"› Explain this tag: {report}\n• Still working", False),
+        ]:
+            with self.subTest(text=text), patch.object(client, "call", return_value={
+                    "text": text, "complete": False, "how": "screen", "why": "working"}) as call:
+                self.assertEqual(client.has_recent_hc_message(), expected)
+                call.assert_called_once_with(["read", "--json", "--lines", "100", "t1"])
+
+    def test_unrecognized_read_response_raises(self):
+        client = w.HC(SimpleNamespace(orchestrator="t1"))
+        with patch.object(client, "call", return_value={"text": None}):
+            with self.assertRaisesRegex(ValueError, "Unsupported hc terminal read"):
+                client.has_recent_hc_message()
+
+
 class FileTests(unittest.TestCase):
     def setUp(self):
+        recent_message = patch.object(w.HC, "has_recent_hc_message", return_value=False)
+        self.recent_hc_message = recent_message.start()
+        self.addCleanup(recent_message.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -256,6 +282,24 @@ class FileTests(unittest.TestCase):
         self.assertEqual(send.call_args.kwargs, {"statuses": w.WORKING_STATES})
         self.assertEqual(engine.state["working_reminders"], 1)
         self.assertEqual(engine.state["reminders"], 0)
+
+    def test_working_reminder_waits_until_the_recent_hc_message_leaves_the_window(self):
+        cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20)
+        engine = w.Engine(cfg)
+        active = {"t1": "working", "t2": "working"}
+        self.recent_hc_message.side_effect = [True, False]
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step(active, 0, send)
+            engine.step(active, 10, send)
+            self.recent_hc_message.assert_not_called()
+            self.assertEqual(engine.step(active, 20, send), "monitoring")
+            send.assert_not_called()
+            self.assertFalse(engine.state["working_reminder_attempted"])
+            self.assertEqual(engine.state["working_reminders"], 0)
+            self.assertEqual(engine.step(active, 30, send), "sent")
+            engine.step(active, 40, send)
+        send.assert_called_once()
+        self.assertEqual(self.recent_hc_message.call_count, 2)
 
     def test_working_reminder_is_independent_of_idle_limit_and_rearms_after_quiet(self):
         cfg = w.dataclasses.replace(self.config, orchestrator_working_seconds=20, idle_seconds=20, max_reminders=1)

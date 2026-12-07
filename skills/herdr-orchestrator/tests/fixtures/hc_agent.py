@@ -50,3 +50,6 @@ while True:
             os.write(sys.stdout.fileno(), b"\r\n" + marker + b"\r\n")
             buffer = b""
             working_until = time.monotonic() + 1
+        elif b"\r" in chunk:
+            os.write(sys.stdout.fileno(), "\r\n› ".encode() + buffer.rstrip(b"\r\n") + b"\r\n")
+            buffer = b""

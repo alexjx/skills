@@ -75,10 +75,18 @@ To let the ledger update a Markdown checklist row, append `<!-- hc:item cache-im
 | Role | Responsibility and outcome |
 | --- | --- |
 | Orchestrator | Own dispatch, dependencies, blockers, and delivery. Give reviewers the criteria, plan, design, candidate, and verification evidence. |
-| Planner | Personally read the request and repository context. Author and revise the plan, sequence, dependencies, and acceptance checks. |
+| Planner | Personally read the request and repository context. Prepare and revise the plan, applying [work item sizing](#work-item-sizing) and recording the sequence, dependencies, and acceptance checks. |
 | Designer | Personally inspect the relevant documents and code. Decide, author, and revise the design, including interfaces, data flow, and failure behavior. |
 | Coder | Verify the starting revision and plan and design inputs. Implement within scope, run checks, and report the candidate. Route design gaps back through the orchestrator. |
 | Reviewer | Check the exact candidate against the criteria and report the decision and findings. |
 | Integrator | Integrate approved heads, verify the result, and report source and result revisions. Escalate conflicts that require a design or product decision. |
 
 Workers send one outcome or blocker per assignment. The orchestrator routes all corrections and dependencies. For code corrections, start from the prior candidate head and review the full diff from the original base.
+
+### Work item sizing
+
+Group related steps into one assignment per verifiable outcome within each role. Give each item a clear scope, deliverable, and acceptance check. Keep tightly coupled implementation, tests, and documentation together and list their steps under that item in the plan.
+
+Split an assignment when separate ownership, a dependency that requires a handoff, or meaningful parallel progress justifies the coordination cost. Check that parallel items can proceed independently within their write scopes. Treat available worker slots as a concurrency limit.
+
+Before submitting the plan, consolidate items that serve the same outcome and can be delivered and verified by one worker. For example, a cache invalidation fix and its regression tests form one implementation item. An independently testable change to another subsystem can run in parallel if it has a separate write scope.

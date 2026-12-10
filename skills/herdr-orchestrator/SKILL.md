@@ -17,20 +17,21 @@ Only the orchestrator dispatches work. Keep one job ID, [job manifest and ledger
 
 Run `hc --skill`. Use the [job CLI](references/job-schema.md#job-cli) to initialize or load the job. Agree on roles, workspaces, scopes, concurrency, acceptance criteria, escalation, and launch or reset permissions. Record the user's decisions in the plan and the approved slots and dependencies in the manifest.
 
-Size assignments using [work item sizing](references/job-schema.md#work-item-sizing). For coding slices, default to planning and design → implementation → review → integration. Record the required phase dependencies. Leave unstaffed work pending. Use [worker commands](references/workers.md) to bind or launch approved slots and record verified context.
+Size assignments using [work item sizing](references/job-schema.md#work-item-sizing). For coding slices, default to planning and design → implementation → review → integration. Follow the plan's named review owner when setting up or resuming the job. Create a reviewer work item only when the plan assigns that review to a worker. Record the required phase dependencies. Leave unstaffed work pending. Use [worker commands](references/workers.md) to bind or launch approved slots and record verified context.
 
 Start or reuse the [watchdog](references/watchdog.md#orchestrator-setup) before dispatch. Resume from `status`, the plan, and the saved messages. Reconcile unresolved handoffs and write ownership before reassigning work.
 
 ## Dispatch and verify
 
-1. Run `status` at job start, after each report, and on recovery. Dispatch every eligible independent item within the agreed scope and limits. Refill freed slots in the same turn.
-2. Inspect the exact artifact or revision and evidence in each worker outcome. Check work item sizing before accepting a plan. Use `resolve` to record the decision and make verified inputs available to dependent assignments. Route plan and design corrections to their owners. Give reviewers the criteria, exact candidate, and evidence. Have the integration owner verify the result and record the integrated revision.
-3. Update the checklist with `sync-checklist` for linked rows and verified evidence for any additional acceptance checks. Use `reopen` when evidence becomes invalid. After two unresolved rounds without progress, inspect prior attempts and change approach or report the specific blocker.
-4. Verify the final result, then record `complete` with the verification evidence. Publishing and merging require user authorization.
+1. Run `status` at job start, after each report, and on recovery. Dispatch ready independent items that match the plan's ownership, prerequisites, and limits. Refill freed slots in the same turn.
+2. Inspect the exact artifact or revision and evidence in each worker outcome. Check work item sizing before accepting a plan. Use `resolve` to record the decision and make verified inputs available to dependent assignments. Route corrections to their owners.
+3. When the plan names you as review owner, personally inspect the exact candidate, run the checks needed for judgment, and record the revision, verdict, findings, and evidence in the plan. When the plan assigns a worker to review, dispatch the exact candidate, criteria, and evidence to that worker and verify the returned verdict applies to that candidate. When review is required, advance to integration only after the named owner approves the revision. Have the integration owner verify the result and record the integrated revision.
+4. Update the checklist with `sync-checklist` for linked rows and verified evidence for any additional acceptance checks. Use `reopen` when evidence becomes invalid. After two unresolved rounds without progress, inspect prior attempts and change approach or report the specific blocker.
+5. Verify the final result, then record `complete` with the verification evidence. Publishing and merging require user authorization.
 
 ## Wait for messages
 
-Dispatch ready work before yielding. Let the watchdog poll. Resume on the next notification when further progress depends on a worker. Leave blocked items pending, and record `block` if only human input can advance the job.
+Dispatch ready work and complete any unblocked review you own before yielding. Let the watchdog poll. Resume on the next notification when further progress depends on a worker. Leave blocked items pending, and record `block` if only human input can advance the job.
 
 - On `WATCHDOG_RECONCILE`, use `status` to account for every worker. Check pending reports, checkpoints, and artifacts before treating an inactive worker's assignment as complete. Inspect missing delivery with one targeted `hc read` when needed. Finish reconciliation before dispatch or delivery.
 - On `WATCHDOG_ORCHESTRATOR_WORKING`, stop polling. Hand off code work with verified checkpoints and dispatch ready items. If all workers are inactive, reconcile first. Yield when the next action depends on a report.

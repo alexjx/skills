@@ -23,7 +23,7 @@ For an existing Markdown job, resolve outstanding legacy handoffs using their or
 
 ## Manifest
 
-Add only agreed slots and work items to the JSON created by `init`. The slot and item keys are stable identifiers. Here is an example of the `slots`, `items`, and optional `max_parallel` fields.
+Add only agreed slots and worker items to the JSON created by `init`. The slot and item keys are stable identifiers. This example shows the `slots`, `items`, and optional `max_parallel` fields for a job whose plan assigns review to a worker.
 
 ```json
 {
@@ -62,6 +62,8 @@ Use `depends_on` for required predecessors. The script checks dependencies, path
 
 To let the ledger update a Markdown checklist row, append `<!-- hc:item cache-implementation -->` to the row. Run `job sync-checklist` when the plan is available for editing. It updates linked checkboxes from verified items. Record evidence for unlinked acceptance steps in the plan.
 
+For lead-owned review, use an unlinked checklist row in the plan and make the integration item depend on the implementation item. Record approval for the exact candidate in the plan before dispatching integration, even if `status` lists it as ready. For worker-owned review, make the integration item depend on the reviewer item.
+
 ## Handoffs and recovery
 
 - Use `job dispatch cache-implementation --to coder-1` to record and send the assignment. The message includes the plan, required readings, context, acceptance criteria, and an exact reply command. The script persists the message before delivery.
@@ -69,6 +71,8 @@ To let the ledger update a Markdown checklist row, append `<!-- hc:item cache-im
 - Run `job resolve ASSIGNMENT_ID verified --artifact 'exact revision or artifact path' --evidence 'verification performed'`. Use `retry` or `blocked` for unresolved work. Use `--progress` when evidence shows progress during an unresolved round. Use `--recovered` after verifying a checkpoint and resolving the handoff when the original report is unavailable.
 - When delivery is ambiguous, inspect the receiving terminal and saved message. Use `job delivery MESSAGE_ID observed --evidence 'receipt evidence'` after confirming receipt, or `job delivery MESSAGE_ID retry --evidence 'inspection showing no delivery'` after confirming it did not arrive. The tool reuses the saved message and ID. Resolve any active assignment before replacing its worker.
 - Use `job reopen ITEM --evidence 'reason'` to clear a blocker or invalidate prior verification and dependent items. Use `status` after each report or recovery to refill eligible slots. The `stalled` field identifies items with at least two unresolved attempts without recorded progress.
+
+If a reviewer item conflicts with the plan's review owner, reconcile affected active assignments, reopen the item if already verified, and update the queue to match the plan. Retain any worker reports as supporting evidence for the named owner's review. Follow the agreed reassignment process if ownership needs to change.
 
 ## Role execution
 

@@ -34,7 +34,11 @@ Add only agreed slots and worker items to the JSON created by `init`. The slot a
       "reset": "/new",
       "write_scope": "src/cache and its tests"
     },
-    "reviewer-1": {"role": "reviewer", "workspace": "/project/worktrees/review"}
+    "reviewer-1": {
+      "role": "reviewer",
+      "workspace": "/project/worktrees/integration",
+      "write_scope": "Cache change in the integration worktree and its integration branch"
+    }
   },
   "items": {
     "cache-implementation": {
@@ -50,12 +54,20 @@ Add only agreed slots and worker items to the JSON created by `init`. The slot a
       "context": "Check the design and acceptance criteria in the job plan.",
       "action": "Review the exact recorded candidate.",
       "done_when": "Report the reviewed revision, decision, and findings."
+    },
+    "cache-integration": {
+      "role": "reviewer",
+      "depends_on": ["cache-review"],
+      "writes": true,
+      "context": "Use the approved candidate and integration target recorded in the job plan.",
+      "action": "Integrate the approved candidate and run the planned integration checks.",
+      "done_when": "Report the source and integrated revisions and the integration check results."
     }
   }
 }
 ```
 
-Use `depends_on` for required predecessors. The script checks dependencies, path availability, bound roles, worker context, active write workspaces, and concurrency at dispatch. It copies verified dependency artifacts and evidence into assignments. Use `inputs` for required paths and `skills` for absolute paths to required readings. `writes` defaults to true for coder and integrator items. Set it explicitly for other items that need a write scope. Keep concurrent writers in separate worktrees under the project prefix. Integration runs one item at a time.
+Use `depends_on` for required predecessors. The script checks dependencies, path availability, bound roles, worker context, active write workspaces, and concurrency at dispatch. It copies verified dependency artifacts and evidence into assignments. Use `inputs` for required paths and `skills` for absolute paths to required readings. `writes` defaults to true for coder and integrator items. Set it explicitly for other items that need a write scope. Keep concurrent writers in separate worktrees under the project prefix. Schedule one integration at a time.
 
 ### Plan checklist
 
@@ -63,10 +75,16 @@ Append `<!-- hc:item cache-implementation -->` to link a checklist row to a mani
 
 ## Review and integration
 
-When review is required, dispatch integration only after the plan's named review owner approves the exact candidate. Set up the dependency that matches the plan's review owner.
+The implementation report starts review. After checking the candidate and its test evidence, resolve the implementation assignment as `verified` with the exact candidate revision so review can use it. Keep the implementation worker's session and worktree available until integration is verified.
 
-- **Orchestrator review.** Use an unlinked review row in the plan and make integration depend on implementation. Personally inspect and check the candidate. Record its revision, verdict, findings, and evidence in the plan before dispatching integration, even if `status` already lists it as ready.
-- **Worker review.** Create a reviewer item and make integration depend on it. Give the reviewer the exact candidate, criteria, plan and design inputs, and verification evidence. Resolve the required review as verified for integration only after confirming that its approval covers that candidate.
+1. **Review the candidate.** The reviewer inspects the full diff from the original base, checks the acceptance criteria and verification evidence, and records the exact candidate revision, verdict, and findings. Approval applies to that revision.
+2. **Return requested changes.** Resolve any active review or integration assignment as `retry` with the findings. Run `job reopen` on the verified implementation item to invalidate dependent verification, and mark affected unlinked checklist rows pending. Add the prior candidate revision and actionable findings to the reopened item's `context` in the manifest. Redispatch to the same worker in the same session and worktree. The worker starts from that revision, fixes the findings, reruns the affected checks, and reports a candidate for fresh review.
+3. **Integrate the approved candidate.** The reviewer integrates the approved revision into the plan's target, runs the required checks there, and records the source revision, integrated revision, and results. If integration requires a change to the candidate, send it through the same rework and review loop. Verified integration allows [worker closure](workers.md#close-a-worker).
+
+Record the review and integration ownership in the plan.
+
+- **Orchestrator by default.** Track both steps as unlinked checklist rows. Personally review and integrate, and record evidence for each row.
+- **Separate reviewer named in the plan.** Create a `reviewer` item that depends on implementation and a second `reviewer` item with `writes: true` that depends on review. Give that reviewer an approved integration workspace and write scope. Resolve the review as verified only after confirming approval of the exact implementation candidate. Dispatch both items to the same reviewer. When switching items, use `job context <slot> --item <item> --evidence <evidence>` to record verified context before dispatch.
 
 If the queued review conflicts with the plan, reconcile active assignments and reopen verified items as needed before changing the queue. Keep prior reports as evidence and follow the agreed reassignment process for ownership changes.
 
@@ -87,15 +105,13 @@ The CLI verifies the recorded core, local terminal IDs, live foreground director
 | Planner | Personally read the request and repository context. Prepare and revise the plan, applying [work item sizing](#work-item-sizing) and recording the sequence, dependencies, and acceptance checks. |
 | Designer | Personally inspect the relevant documents and code. Decide, author, and revise the design, including interfaces, data flow, and failure behavior. |
 | Coder | Verify the starting revision and plan and design inputs. Implement within scope, run checks, and report the candidate. Route design gaps back through the orchestrator. |
-| Reviewer | Check the exact candidate against the criteria and report the decision and findings. When reviewing a plan, check assignment boundaries and completion criteria against [work item sizing](#work-item-sizing). |
+| Reviewer | Check the exact candidate, report the decision and findings, then integrate and verify the approved revision when assigned integration. When reviewing a plan, check assignment boundaries and completion criteria against [work item sizing](#work-item-sizing). |
 | Integrator | Integrate approved heads and report the source revisions with the verified result. Escalate conflicts that require a design or product decision. |
-
-For code corrections, start from the prior candidate head and review the full diff from the original base.
 
 ### Work item sizing
 
-Give each worker one outcome they can complete and verify in a single assignment. Size implementation by architectural responsibility. Define the scope, owning component, inputs, dependencies, deliverable, and completion criteria.
+Give each implementation worker one coherent change they can complete and verify end to end. Define the owning component, scope, inputs, dependencies, deliverable, and completion criteria. A standalone assignment justifies a separate worker when the complete outcome warrants the setup, handoff, and review.
 
-Keep the implementation, required wiring, essential unit tests, and tightly coupled documentation together. The worker writes and runs those tests for the main behavior and reports the results before handoff.
+Keep implementation, required wiring, focused unit tests, and tightly coupled documentation in the same assignment. Track related steps on its checklist. The worker writes and runs tests for the main behavior and reports the candidate revision and results together.
 
-Split work where separate ownership, a necessary handoff, or meaningful parallel progress justifies the coordination cost. Check that parallel items can proceed independently within their write scopes. A cache invalidation fix and its regression tests belong together. An independently testable change to another subsystem can run in parallel within its own write scope.
+Split at an ownership or dependency boundary when each piece has a defined handoff and an independently verifiable result. Use parallel slots for changes that can proceed independently within their write scopes. For example, keep a cache invalidation fix, its call-site wiring, and regression tests together. An independently testable change to another subsystem can run alongside it within its own write scope.

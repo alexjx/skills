@@ -16,7 +16,7 @@ Reuse the watchdog configuration and state while the recorded core and orchestra
 
 - **`WATCHDOG_RECONCILE`** arrives after the orchestrator and all monitored workers stay inactive for the idle interval. Use `status` to account for each worker, including exited workers. Check reports, checkpoints, and artifacts and use a targeted `hc read` for missing delivery evidence. Reconcile before dispatching or recording a job decision.
 - **`WATCHDOG_ORCHESTRATOR_WORKING`** follows continuous working status. Stop polling, hand off implementation to assigned workers with verified checkpoints, and dispatch eligible work. Reconcile first if all workers are inactive. Yield when the next action depends on a report.
-- **`WATCHDOG_WORKER_ERROR`** runs independently of the timers. Use the supplied `hc read` command to diagnose the error. Preserve completed work and recover from the verified checkpoint or follow the agreed reassignment process.
+- **`WATCHDOG_WORKER_ERROR`** runs independently of the timers. Use the supplied `hc read` command to diagnose the error. Reconcile the assignment and apply the [worker recovery and closure rules](workers.md#close-a-worker).
 
 Use `hc read <watchdog>` for status changes and reminder delivery. A recent `<hc` message can defer the working reminder. A finished orchestrator or an expired watchdog leaves the job incomplete. For timing defaults and standalone options, see `Config` and `hc_watchdog.py --help`. Change timings in the generated configuration before launch.
 

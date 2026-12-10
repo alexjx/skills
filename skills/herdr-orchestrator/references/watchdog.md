@@ -2,23 +2,23 @@
 
 ## Orchestrator setup
 
-Use the [job CLI](job-schema.md#job-cli) to start or reuse the watchdog. Before any dispatch, confirm that `watchdog status` returns `ready: true`. It verifies the watchdog's initial monitoring output and required terminals. `bind` and `launch` label workers for monitoring. Leave exited workers on the roster until reconciled.
+Use `job watchdog start` to start or reuse the watchdog. Before dispatch, confirm that `job watchdog status` returns `ready: true`. `bind` and `launch` label workers for monitoring. Leave exited workers on the roster until reconciled.
 
-On restart, use the same config and state. Timers start with fresh observations and reminder history persists. If the original orchestrator exited or the core changed, recover the plan and create a fresh watchdog configuration with a new run ID for the live orchestrator.
+Reuse the watchdog configuration and state while the recorded core and orchestrator terminal still match. If either changes, preserve the old ledger and reconcile outstanding work from its records and artifacts. Initialize a fresh run at a new manifest path with the same job ID. Carry forward verified artifacts as inputs and replace obsolete checklist links with evidence in the plan.
 
 ## Stop on completion or a human blocker
 
-- Run `job sync-checklist` and finish verification on the Markdown checklist, then run `job complete --evidence 'verified revision and checks'`. The job tool checks the ledger and watchdog verifies that the complete Markdown checklist still has the recorded hash.
+- Verify the final result, sync linked checklist rows, and check off verified unlinked rows. Run `job complete --evidence 'verified revision and checks'`. The job tool checks the ledger and the watchdog verifies the completed checklist against its recorded hash.
 - Run `job block --evidence 'specific human input needed'` when only human input can advance the job. After the watchdog exits and the blocker is resolved, run `job watchdog clear-block`, then `job watchdog start`.
 - Run `job watchdog stop` to cancel monitoring. Check the terminal and recorded decision with `job watchdog status` and `job status`.
 
 ## Behavior and recovery
 
-- `WATCHDOG_RECONCILE` fires when the orchestrator is idle or done and all monitored workers are idle, done, or finished for the configured idle interval. It names the workers, including those that exited. Verify their assignments and evidence before closing them.
-- `WATCHDOG_ORCHESTRATOR_WORKING` becomes eligible after continuous working status. A message starting with `<hc` in the last three recognizable prompts defers the steer. A working full-screen agent may expose only its visible screen. The attempt persists across restarts and rearms after a known transition out of working.
-- `WATCHDOG_WORKER_ERROR` identifies a worker that reported an error and includes a targeted `hc read` command. It runs independently of both timers.
+- **`WATCHDOG_RECONCILE`** arrives after the orchestrator and all monitored workers stay inactive for the idle interval. Use `status` to account for each worker, including exited workers. Check reports, checkpoints, and artifacts and use a targeted `hc read` for missing delivery evidence. Reconcile before dispatching or recording a job decision.
+- **`WATCHDOG_ORCHESTRATOR_WORKING`** follows continuous working status. Stop polling, hand off implementation to assigned workers with verified checkpoints, and dispatch eligible work. Reconcile first if all workers are inactive. Yield when the next action depends on a report.
+- **`WATCHDOG_WORKER_ERROR`** runs independently of the timers. Use the supplied `hc read` command to diagnose the error. Preserve completed work and recover from the verified checkpoint or follow the agreed reassignment process.
 
-Use `hc read <watchdog>` for role counts, status changes, and reminder delivery. A finished orchestrator or watchdog expiry leaves the job incomplete. The standalone `hc_watchdog.py --help` entry point remains available for existing setups. To adjust timings for a new run, edit the generated config before launch. Defaults come from `Config` in the script.
+Use `hc read <watchdog>` for status changes and reminder delivery. A recent `<hc` message can defer the working reminder. A finished orchestrator or an expired watchdog leaves the job incomplete. For timing defaults and standalone options, see `Config` and `hc_watchdog.py --help`. Change timings in the generated configuration before launch.
 
 ## Verification
 

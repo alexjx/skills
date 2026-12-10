@@ -568,8 +568,8 @@ class Engine:
                 f"Before dispatching more work or making a final job decision, reconcile every worker "
                 f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
-                "handoffs pending. Dispatch any remaining ready work. If the job is complete, verify it "
-                "and record the decision. Follow Reconcile an idle job in the herdr-orchestrator skill.")
+                "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
+                "and record the decision. See Wait for messages in the herdr-orchestrator skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         self.state.update(pending=True, reminders=number, idle_attempts=self.state["idle_attempts"] + 1,
                           last_sent_wall=time.time(), outcome="monitoring")
@@ -622,13 +622,14 @@ class Engine:
         skill = Path(__file__).resolve().parents[1] / "SKILL.md"
         body = ("Stop polling worker status, terminals, or logs. Hand off implementation and debugging "
                 f"to the assigned workers using the job plan at {self.cfg.plan} and your latest checkpoints. "
-                "Dispatch ready work before yielding. If all workers are inactive, reconcile their reports "
+                "Dispatch ready work before yielding, subject to the plan's review gate. "
+                "If all workers are inactive, reconcile their reports "
                 "and unfinished assignments so you can dispatch or verify completion. Rely on incoming hc "
                 "notification messages for worker results and blockers. Yield when the next action depends "
                 "on a report.\n\n"
                 f"The watchdog has observed the orchestrator working for at least "
                 f"{self.cfg.orchestrator_working_seconds:g} seconds. Re-read {skill}, especially "
-                "Dispatch ready work and Wait for messages.")
+                "\"Dispatch and verify\" and \"Wait for messages\".")
         try:
             return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Delegate ready work",
                                       number, body, channel=".working", statuses=WORKING_STATES)

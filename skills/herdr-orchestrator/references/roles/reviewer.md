@@ -1,11 +1,11 @@
 # Reviewer
 
-The orchestrator uses this guide by default. A separate reviewer uses it when the plan assigns review or integration to them. Check the brief against the original user instructions, including when you wrote the brief yourself. Give the implementation worker a complete design they can implement and test.
+The user designates the reviewer, who owns both review and integration. Personally check the brief, review the candidate, integrate the approved revision, and verify the result. Do not delegate review or integration to coding workers. Route requested code fixes through the orchestrator to the original worker, then personally review and integrate the revised candidate.
 
 ## Before implementation dispatch
 
-1. Compare the draft brief against the original user instructions and approved decisions. Trace each applicable instruction to an implementation step or constraint and a check. Use the user's exact wording when the behavior or content depends on it.
-2. Check the [assignment boundaries](../job-schema.md#work-item-sizing). Verify that the brief gives the worker the starting revision, owning components and entry points, required behavior, design decisions, and wiring. Specify the interfaces, state changes, edge cases, and failure paths that matter for this change. Give the worker checks with expected results. Reserve consequential unresolved design choices for the design owner.
+1. Compare the draft brief against the original user instructions and approved decisions, including when you wrote the brief yourself. Trace each applicable instruction to an implementation step or constraint and a check. Use the user's exact wording when the behavior or content depends on it.
+2. Check that the designated designer supplied the [complete blueprint](designer.md#prepare-the-blueprint). Verify that the worker has a starting revision, a defined write scope, implementation direction, wiring, and checks with expected results. Return the brief to the designer if it leaves architecture, interfaces, component boundaries, or required behavior for the worker to decide.
 3. For a port, pin the source and target baseline. Identify the instructions, interfaces, observable behavior, and edge cases that carry over, with any user-approved changes. Give the implementer examples or parity checks that would reveal omissions.
 4. Approve the brief only when a worker can implement and verify it from the assigned inputs. Record exactly which brief you approved. If it needs changes, have the brief or design owner revise it and check the updated version before dispatch.
 

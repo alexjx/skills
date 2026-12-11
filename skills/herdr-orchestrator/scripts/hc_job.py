@@ -6,6 +6,7 @@ import argparse
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -14,8 +15,9 @@ import sys
 import time
 import uuid
 
-from hc_job_spec import JobSpec, nonempty, token
-from hc_protocol import Endpoint, parse_message, render_assignment, render_report
+from hc_job_spec import BLUEPRINT_VERSION, STAFFING_VERSION, JobSpec, absolute_path, nonempty, token
+from hc_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
+                         render_report, render_start_request)
 from hc_runtime import Runtime, discover_core
 from hc_watchdog import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID,
                          atomic_json, atomic_text, checklist_entries, instance_lock, read_decision, write_decision)
@@ -32,6 +34,15 @@ def state_path(job_file):
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(asdict(value), default=str, sort_keys=True).encode()).hexdigest()
+
+
+def require_terminal(terminal):
+    if os.environ.get("HC_TERMINAL_ID") != terminal:
+        raise ValueError(f"Run this command in the assigned Herdr terminal {terminal}")
+
+
+def guides_revision(guides):
+    return hashlib.sha256(json.dumps(guides).encode()).hexdigest()
 
 
 def init(args, job_file):
@@ -73,11 +84,13 @@ def init(args, job_file):
     if not args.watchdog_config:
         atomic_json(config_path, raw_config)
     atomic_json(job_file, {
+        "version": STAFFING_VERSION,
         "job_id": ident, "project": str(project), "plan": str(plan), "watchdog_config": str(config_path),
         "orchestrator": orchestrator, "slots": {orchestrator: {"role": "orchestrator", "workspace": str(workspace)}},
         "items": {},
     })
     atomic_json(state_path(job_file), {
+        "version": STAFFING_VERSION,
         "job_id": ident, "terminals": {orchestrator: args.terminal}, "contexts": {},
         "assignments": {}, "verified": {}, "blocked": {},
     })
@@ -98,9 +111,54 @@ class Job:
         if (self.state["job_id"] != self.spec.job_id
                 or self.terminals.get(self.spec.orchestrator) != self.spec.config.orchestrator):
             raise ValueError("Job manifest and ledger identities differ")
+        if self.state.get("version", 1) != self.spec.version:
+            raise ValueError("Job manifest version differs from the initialized ledger")
 
     def save(self):
         atomic_json(state_path(self.path), self.state)
+
+    def orchestrator_guides(self):
+        self.spec.require_staffing()
+        paths = []
+        if self.spec.designer == self.spec.orchestrator:
+            paths.extend(guide_paths("designer"))
+            for item in self.spec.items.values():
+                if item.role == "designer":
+                    paths.extend(item.skills)
+        if self.spec.reviewer in {None, self.spec.orchestrator}:
+            paths.extend(guide_paths("reviewer"))
+        return load_guides("orchestrator", paths)
+
+    def start(self, assignment_id=None):
+        if assignment_id is None:
+            terminal = self.spec.config.orchestrator
+            require_terminal(terminal)
+            self.runtime.verify_route(terminal, terminal)
+            guides = self.orchestrator_guides()
+            self.state["orchestrator_guides"] = guides_revision(guides)
+            self.save()
+            return {"guides": guides}
+
+        record = self.assignments[assignment_id]
+        if "brief" not in record:
+            raise ValueError("This saved assignment uses its original instructions")
+        if "resolution" in record or record["delivery"] == "rejected":
+            raise ValueError(f"Assignment {assignment_id} is closed or was not delivered")
+        recipient = parse_message(record["text"]).recipient
+        require_terminal(recipient.terminal)
+        self.lint()
+        self.verify_workspace(record["worker"], recipient.terminal)
+        if not record["started"]:
+            record["started"] = True
+            if record["delivery"] == "uncertain":
+                record.update(delivery="observed", delivery_evidence="Assigned worker opened the assignment")
+            self.save()
+        return {"guides": record["guides"], "assignment": record["brief"]}
+
+    def require_orchestrator_guides(self):
+        require_terminal(self.spec.config.orchestrator)
+        if self.state.get("orchestrator_guides") != guides_revision(self.orchestrator_guides()):
+            raise ValueError("Run job start in the orchestrator terminal to load the current guides")
 
     def worker_event(self, name, action, terminal, **detail):
         history = self.state.setdefault("worker_history", {}).setdefault(name, [])
@@ -214,10 +272,17 @@ class Job:
         slot = self.spec.slots[worker]
         if item.role != slot.role:
             return "role mismatch"
+        owner = {"designer": self.spec.designer, "reviewer": self.spec.reviewer,
+                 "integrator": self.spec.reviewer}.get(item.role)
+        if owner is not None and worker != owner:
+            return f"assigned to the designated {item.role} {owner}"
         if item_id in self.verified or item_id in self.blocked:
             return "item already resolved or blocked"
         if missing := [dep for dep in item.depends_on if dep not in self.verified]:
             return "unverified dependencies: " + ", ".join(missing)
+        if missing_blueprints := [dep for dep in self.spec.designer_dependencies(item)
+                                   if "blueprint" not in self.assignments[self.verified[dep]["assignment"]]]:
+            return "reverify designer blueprints: " + ", ".join(missing_blueprints)
         if paths := [str(path) for path in item.inputs if not path.exists()] + [
                 str(path) for path in item.skills if not path.is_file()]:
             return "missing inputs: " + ", ".join(paths)
@@ -243,6 +308,7 @@ class Job:
         return None
 
     def dispatch(self, item_id, worker):
+        self.require_orchestrator_guides()
         self.lint()
         if reason := self.eligibility(item_id, worker):
             raise ValueError(f"Cannot dispatch {item_id} to {worker}: {reason}")
@@ -267,14 +333,20 @@ class Job:
         action = item.action
         if item.writes:
             action += "\nWrite scope: " + slot.write_scope
+        blueprints = [self.assignments[self.verified[dep]["assignment"]]["blueprint"]
+                      for dep in self.spec.designer_dependencies(item)]
+        blueprint_paths = {Path(blueprint["path"]) for blueprint in blueprints}
+        guides = load_guides(item.role, [path for path in item.skills if path not in blueprint_paths])
+        guides[1:1] = blueprints
         message = render_assignment(ASSIGNMENT_KINDS[item.role], job_id=self.spec.job_id, item_id=item_id,
                                     message_id=message_id, sender=self.endpoint(self.spec.orchestrator),
                                     recipient=self.endpoint(worker), job_file=self.path, plan=self.spec.plan,
                                     core_id=self.spec.config.core_id, project=self.spec.config.cwd_prefix,
                                     workspace=slot.workspace, context=context, action=action,
-                                    done_when=item.done_when, skills=list(item.skills),
+                                    done_when=item.done_when, skills=[Path(guide["path"]) for guide in guides[1:]],
                                     dependencies=dependencies, follows=follows)
-        record = {"text": message, "item": item_id, "worker": worker,
+        record = {"text": render_start_request(message, self.path), "brief": message,
+                  "guides": guides, "started": False, "item": item_id, "worker": worker,
                   "workspace": str(slot.workspace), "writes": item.writes,
                   "item_fingerprint": fingerprint(item), "slot_fingerprint": fingerprint(slot)}
         self.assignments[message_id] = record
@@ -302,7 +374,12 @@ class Job:
 
     def report(self, ident, outcome):
         assignment = self.assignments[ident]
-        text = render_report(assignment["text"], outcome)
+        legacy = "brief" not in assignment
+        if not legacy:
+            require_terminal(parse_message(assignment["text"]).recipient.terminal)
+            if not assignment["started"]:
+                raise ValueError(f"Run job start --assignment {ident} to load the required guides before reporting")
+        text = render_report(assignment["text"], outcome, require_skills_read=legacy)
         if report := assignment.get("report"):
             if report["text"] == text and report["delivery"] in {"sent", "observed"}:
                 return {"message_id": f"{ident}.report", "turn": report.get("turn"), "delivery": report["delivery"]}
@@ -337,6 +414,7 @@ class Job:
         return self.deliver(record, quiet=assignment)
 
     def resolve(self, ident, decision, evidence, artifact, recovered, progress):
+        self.require_orchestrator_guides()
         record = self.assignments[ident]
         if "resolution" in record:
             raise ValueError(f"Assignment {ident} is already resolved")
@@ -344,16 +422,57 @@ class Job:
         if report.get("delivery") not in {"sent", "observed"} and not recovered:
             raise ValueError("Verify the report delivery or supply --recovered with checkpoint evidence")
         item_id = record["item"]
+        blueprint = None
         if decision == "verified":
+            if record.get("started") is False:
+                raise ValueError(f"The worker must open assignment {ident} before it can be verified")
             self.lint()
             artifact = nonempty(artifact, "verified artifact or exact revision")
+            if self.spec.version >= BLUEPRINT_VERSION and self.spec.items[item_id].role == "designer":
+                blueprint = self.read_blueprint(artifact)
+                artifact = blueprint["path"]
         resolution = {"decision": decision, "evidence": nonempty(evidence, "resolution evidence"),
                       "artifact": artifact, "progress": progress or decision == "verified"}
         record["resolution"] = resolution
+        if blueprint is not None:
+            record["blueprint"] = blueprint
         if decision == "verified":
             self.verified[item_id] = {**resolution, "assignment": ident}
         elif decision == "blocked":
             self.blocked[item_id] = resolution["evidence"]
+        self.save()
+        return {"item": item_id, **resolution}
+
+    def read_blueprint(self, artifact):
+        path = absolute_path(artifact, "verified designer blueprint")
+        if not path.is_relative_to(self.spec.project) or not path.is_file():
+            raise ValueError("The verified designer blueprint must be a file inside the project")
+        return read_guide(path)
+
+    def record_blueprint(self, item_id, artifact, evidence):
+        self.require_orchestrator_guides()
+        item = self.spec.items[item_id]
+        if self.spec.designer != self.spec.orchestrator or item.role != "designer":
+            raise ValueError("Only the orchestrator designated as designer can record a local blueprint")
+        self.lint()
+        if read_decision(self.spec.config):
+            raise ValueError("The watchdog has a terminal job decision")
+        if item_id in self.verified or item_id in self.blocked or any(
+                record["item"] == item_id for record in self.active()):
+            raise ValueError(f"Reconcile or reopen {item_id} before recording its blueprint")
+        if missing := [dep for dep in item.depends_on if dep not in self.verified]:
+            raise ValueError("Unverified dependencies: " + ", ".join(missing))
+        if missing := [str(path) for path in item.inputs if not path.exists()]:
+            raise ValueError("Missing inputs: " + ", ".join(missing))
+        blueprint = self.read_blueprint(artifact)
+        resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
+                      "artifact": blueprint["path"], "progress": True}
+        ident = f"{item_id}-{uuid.uuid4().hex[:8]}"
+        self.assignments[ident] = {"item": item_id, "worker": self.spec.orchestrator,
+                                   "text": f"Blueprint recorded by designated designer {self.spec.orchestrator}",
+                                   "item_fingerprint": fingerprint(item), "resolution": resolution,
+                                   "blueprint": blueprint}
+        self.verified[item_id] = {**resolution, "assignment": ident}
         self.save()
         return {"item": item_id, **resolution}
 
@@ -429,6 +548,9 @@ class Job:
         for ident, item in self.spec.items.items():
             if ident in self.verified or ident in self.blocked:
                 continue
+            if item.role == "designer" and self.spec.designer == self.spec.orchestrator:
+                waiting[ident] = {"staffing": "Record the blueprint from the orchestrator terminal"}
+                continue
             candidates = [worker for worker, slot in self.spec.slots.items() if slot.role == item.role]
             for worker in candidates:
                 reason = self.eligibility(ident, worker)
@@ -453,13 +575,14 @@ class Job:
                 "unbound_slots": sorted(self.spec.slots.keys() - self.terminals.keys()),
                 "unrecorded_members": sorted(observations.keys() - set(self.terminals.values())),
                 "active": {ident: {"worker": record["worker"], "item": record["item"], "delivery": record["delivery"],
-                                   "report": record.get("report", {}).get("delivery")}
+                                   "started": record.get("started"), "report": record.get("report", {}).get("delivery")}
                            for ident, record in self.assignments.items() if "resolution" not in record},
                 "stalled": {ident: count for ident, count in stalled.items() if count >= 2 and ident not in self.verified},
                 "watchdog": self.runtime.watchdog_status(), "decision": read_decision(self.spec.config)}
 
     def decide(self, outcome, evidence):
         if outcome == "complete":
+            self.require_orchestrator_guides()
             self.lint()
             if (not self.spec.items or self.active() or self.blocked
                     or self.spec.items.keys() - self.verified.keys()):
@@ -505,6 +628,8 @@ def parser():
     send = commands.add_parser("dispatch", help="Record, render, and send an eligible assignment")
     send.add_argument("item")
     send.add_argument("--to", required=True)
+    start = commands.add_parser("start", help="Load required guides and open an assignment for its role")
+    start.add_argument("--assignment", help="Open the worker assignment instead of the orchestrator guides")
     report = commands.add_parser("report", help="Record and send an assignment outcome")
     report.add_argument("--assignment", required=True)
     report.add_argument("--outcome-file", required=True, type=Path)
@@ -521,6 +646,10 @@ def parser():
     resolve.add_argument("--artifact")
     resolve.add_argument("--recovered", action="store_true", help="Use a verified checkpoint instead of a delivered report")
     resolve.add_argument("--progress", action="store_true", help="Record verified progress on an unresolved item")
+    blueprint = commands.add_parser("record-blueprint", help="Verify a blueprint authored by the orchestrator as designer")
+    blueprint.add_argument("item")
+    blueprint.add_argument("--artifact", required=True)
+    blueprint.add_argument("--evidence", required=True)
     reopen = commands.add_parser("reopen", help="Reopen an item and invalidate dependent evidence")
     reopen.add_argument("item")
     reopen.add_argument("--evidence", required=True)
@@ -562,14 +691,22 @@ def execute(job, args):
             return job.worker_history(args.worker)
         case "dispatch":
             return job.dispatch(args.item, args.to)
+        case "start":
+            return job.start(args.assignment)
         case "report":
             return job.report(args.assignment, args.outcome_file.read_text())
         case "message":
-            return {"text": job.message_record(args.message_id)[0]["text"]}
+            record, _ = job.message_record(args.message_id)
+            result = {"text": record["text"]}
+            if "brief" in record and os.environ.get("HC_TERMINAL_ID") == job.spec.config.orchestrator:
+                result["brief"] = record["brief"]
+            return result
         case "delivery":
             return job.recover_delivery(args.message_id, args.disposition, args.evidence)
         case "resolve":
             return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress)
+        case "record-blueprint":
+            return job.record_blueprint(args.item, args.artifact, args.evidence)
         case "reopen":
             return job.reopen(args.item, args.evidence)
         case "complete" | "block":

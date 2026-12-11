@@ -33,8 +33,9 @@ config_dir.mkdir()
 terminals = []
 
 
-def command(argv, timeout=20):
-    result = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=timeout)
+def command(argv, timeout=20, *, caller=None):
+    command_env = env if caller is None else {**env, "HC_TERMINAL_ID": caller}
+    result = subprocess.run(argv, env=command_env, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{argv[:3]}: {result.returncode} {result.stderr} {result.stdout}")
     return result.stdout
@@ -262,69 +263,108 @@ def run():
                                  "watchdog outlives its orchestrator to record the incomplete outcome"]}))
 
 
-def run_job_cli():
-    folder = SCRATCH / "cli-job"
+def run_job_cli(*, combined=False):
+    folder = SCRATCH / ("cli-combined" if combined else "cli-separate")
     folder.mkdir()
-    lead_control, worker_control = folder / "lead.control", folder / "worker.control"
+    lead_control = folder / "lead.control"
     lead_control.write_text("done")
-    worker_control.write_text("idle")
-    lead_received, worker_received = folder / "lead.received", folder / "worker.received"
-    lead = launch("cli-lead", [sys.executable, str(FIXTURE), str(lead_control), str(lead_received)], cwd=folder)
+    lead_received = folder / "lead.received"
+    lead = launch(f"{folder.name}-lead", [sys.executable, str(FIXTURE), str(lead_control), str(lead_received)], cwd=folder)
     wait_state(lead, "done", cwd=folder)
     plan = folder / "plan.md"
-    plan.write_text("- [ ] Verify plan <!-- hc:item plan -->\n")
+    plan.write_text("- [ ] Verify blueprint <!-- hc:item design -->\n- [ ] Verify implementation <!-- hc:item implement -->\n")
     manifest = folder / "job.json"
 
     def job(*args):
-        return json.loads(command(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(manifest), *args]))
+        return json.loads(command(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(manifest), *args],
+                                  caller=lead))
 
     job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
     spec = json.loads(manifest.read_text())
-    spec["slots"]["planner"] = {"role": "planner", "workspace": str(folder),
-                                "launch": [sys.executable, str(FIXTURE), str(worker_control), str(worker_received)]}
-    spec["items"]["plan"] = {"role": "planner", "context": "Plan the verified change",
-                             "action": "Return the plan artifact", "done_when": "The plan is available"}
+    spec.update(designer="lead" if combined else "designer", reviewer="lead")
+    roles = ("coder",) if combined else ("designer", "coder")
+    for role in roles:
+        workspace = folder / role
+        workspace.mkdir()
+        control = workspace / "control"
+        control.write_text("idle")
+        spec["slots"][role] = {"role": role, "workspace": str(workspace), "write_scope": str(workspace),
+                               "launch": [sys.executable, str(FIXTURE), str(control), str(workspace / "received")]}
+    spec["items"]["design"] = {"role": "designer", "context": "Design the change", "writes": True,
+                               "action": "Return the blueprint", "done_when": "The blueprint is available"}
+    spec["items"]["implement"] = {"role": "coder", "depends_on": ["design"], "context": "Use the verified blueprint",
+                                  "action": "Implement the blueprint", "done_when": "The checks pass"}
     manifest.write_text(json.dumps(spec))
+    guides = [Path(guide["path"]).name for guide in job("start")["guides"]]
+    assert guides == (["SKILL.md", "designer.md", "reviewer.md"] if combined else ["SKILL.md", "reviewer.md"])
     started = job("watchdog", "start")
     watcher = started["terminal"]
     terminals.append(watcher)
     assert started["ready"], (started, hc("get", watcher), hc("read", "--json", watcher))
     assert job("watchdog", "start")["terminal"] == watcher
-    worker = job("launch", "planner")["terminal"]
-    terminals.append(worker)
-    wait_state(worker, "idle", cwd=folder)
-    job("context", "planner", "--fresh", "--evidence", "Synthetic worker started in an empty context")
-    assert job("status")["ready"] == {"plan": ["planner"]}
-    dispatched = job("dispatch", "plan", "--to", "planner")
-    assignment = dispatched["message_id"]
-    hc("wait", worker, "--output", "PLAN_TASK_RECEIVED", "--timeout", "10")
-    assert assignment.encode() in worker_received.read_bytes()
-    reply = shlex.split(job("message", assignment)["text"].splitlines()[-1])
-    artifact = folder / "verified-plan.md"
-    artifact.write_text("# Verified work plan\n")
-    Path(reply[-1]).write_text(f"Artifact {artifact}\n\nSkills read: herdr-orchestrator, hc --skill\n")
-    delivered = json.loads(command(reply))
-    assert delivered["message_id"] == f"{assignment}.report"
-    hc("wait", lead, "--output", "WORKER_OUTCOME_RECEIVED", "--timeout", "10")
-    assert delivered["message_id"].encode() in lead_received.read_bytes()
-    assert json.loads(command(reply))["turn"] == delivered["turn"]
-    job("resolve", assignment, "verified", "--artifact", str(artifact), "--evidence", "Verified plan contents")
-    assert job("sync-checklist")["updated"] == ["plan"]
-    assert "- [x]" in plan.read_text()
-    job("release", "planner")
-    assert job("status")["unbound_slots"] == ["planner"]
-    assert [event["action"] for event in job("worker", "planner")["events"]] == ["launched", "context", "released"]
-    job("complete", "--evidence", "Verified synthetic plan and CLI handoff")
+    workers = {}
+    for role in roles:
+        worker = job("launch", role)["terminal"]
+        workers[role] = worker
+        terminals.append(worker)
+        wait_state(worker, "idle", cwd=folder / role)
+        job("context", role, "--fresh", "--evidence", "Synthetic worker started in an empty context")
+
+    def open_assignment(item, role, marker):
+        assignment = job("dispatch", item, "--to", role)["message_id"]
+        worker = workers[role]
+        hc("wait", worker, "--output", marker, "--timeout", "10")
+        assert assignment.encode() in (folder / role / "received").read_bytes()
+        notice = job("message", assignment)["text"]
+        assert "Action:" not in notice
+        opened = json.loads(command(shlex.split(notice.splitlines()[-1]), caller=worker))
+        return assignment, opened
+
+    blueprint = (folder if combined else folder / "designer") / "blueprint.md"
+    blueprint.write_text("# Verified blueprint\n")
+    if combined:
+        assert job("status")["ready"] == {}
+        job("record-blueprint", "design", "--artifact", str(blueprint), "--evidence", "Verified local blueprint")
+    else:
+        assert job("status")["ready"] == {"design": ["designer"]}
+        design, opened_design = open_assignment("design", "designer", "DESIGN_TASK_RECEIVED")
+        assert opened_design["guides"][0]["path"].endswith("roles/designer.md")
+        assert "Action: Return the blueprint" in opened_design["assignment"]
+        design_reply = shlex.split(opened_design["assignment"].splitlines()[-1])
+        Path(design_reply[-1]).write_text(f"Artifact {blueprint}\n")
+        delivered = json.loads(command(design_reply, caller=workers["designer"]))
+        assert delivered["message_id"] == f"{design}.report"
+        hc("wait", lead, "--output", "WORKER_OUTCOME_RECEIVED", "--timeout", "10")
+        assert delivered["message_id"].encode() in lead_received.read_bytes()
+        assert json.loads(command(design_reply, caller=workers["designer"]))["turn"] == delivered["turn"]
+        job("resolve", design, "verified", "--artifact", str(blueprint), "--evidence", "Verified blueprint contents")
+
+    assert job("status")["ready"] == {"implement": ["coder"]}
+    implementation, opened_code = open_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
+    assert opened_code["guides"][1] == {"path": str(blueprint), "text": blueprint.read_text()}
+    code_reply = shlex.split(opened_code["assignment"].splitlines()[-1])
+    Path(code_reply[-1]).write_text("Candidate abc123\n")
+    assert json.loads(command(code_reply, caller=workers["coder"]))["message_id"] == f"{implementation}.report"
+    job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
+    assert job("sync-checklist")["updated"] == ["design", "implement"]
+    assert plan.read_text().count("- [x]") == 2
+    for role in workers:
+        job("release", role)
+        assert [event["action"] for event in job("worker", role)["events"]] == ["launched", "context", "released"]
+    assert job("status")["unbound_slots"] == sorted(roles)
+    job("complete", "--evidence", "Verified synthetic design and implementation handoffs")
     hc("wait", watcher, "--timeout", "15")
     assert hc("get", watcher)["exit_code"] == 0
-    print(json.dumps({"result": "passed", "checks": ["job initialization", "watchdog reuse", "worker launch",
-                      "stored assignment and generated reply", "duplicate report protection", "item verification",
-                      "linked checklist", "worker release", "job completion"]}))
+    print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],
+                      "checks": ["design staffing", "verified blueprint delivered at coder start",
+                                 "role guides and assignment opening", "generated reply", "item verification",
+                                 "linked checklist", "worker release", "job completion"]}))
 
 
 try:
     run()
     run_job_cli()
+    run_job_cli(combined=True)
 finally:
     for terminal in reversed(terminals):
         subprocess.run(["hc", "kill", terminal], env=env, capture_output=True, timeout=10)

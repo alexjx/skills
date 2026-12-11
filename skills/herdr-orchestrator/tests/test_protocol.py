@@ -46,14 +46,14 @@ class ProtocolTests(unittest.TestCase):
         expected_guides = {
             "coder": "roles/worker.md",
             "reviewer": "roles/reviewer.md",
-            "planner": "planning-and-design.md",
-            "designer": "planning-and-design.md",
+            "planner": "../SKILL.md",
+            "designer": "roles/designer.md",
             "integrator": "roles/reviewer.md",
         }
         extra_skill = Path("/skills/tdd/SKILL.md")
         for role, kind in ASSIGNMENT_KINDS.items():
             with self.subTest(role=role):
-                role_guide = protocol.REFERENCES / expected_guides[role]
+                role_guide = (protocol.REFERENCES / expected_guides[role]).resolve()
                 args = self.assignment_args | {
                     "recipient": protocol.Endpoint("worker-1", "t1b", role),
                     "skills": [extra_skill, role_guide, extra_skill],

@@ -19,8 +19,7 @@ REFERENCES = Path(__file__).resolve().parents[1] / "references"
 ROLE_GUIDES = {
     "coder": "roles/worker.md",
     "reviewer": "roles/reviewer.md",
-    "planner": "planning-and-design.md",
-    "designer": "planning-and-design.md",
+    "designer": "roles/designer.md",
     "integrator": "roles/reviewer.md",
 }
 JOB_SCRIPT = Path(__file__).resolve().with_name("hc_job.py")
@@ -133,6 +132,42 @@ def body_text(value, name, *, optional=False):
     return value.strip()
 
 
+def guide_paths(role, skills=()):
+    if role in {"orchestrator", "planner"}:
+        guide = REFERENCES.parent / "SKILL.md"
+    elif role in ROLE_GUIDES:
+        guide = REFERENCES / ROLE_GUIDES[role]
+    else:
+        raise ValueError(f"Unknown assignment role: {role}")
+    return tuple(dict.fromkeys([
+        guide,
+        *(absolute_path(path, "Required reading") for path in skills),
+    ]))
+
+
+def read_guide(path):
+    content = path.read_bytes().decode("utf-8")
+    body_text(content, str(path))
+    return {"path": str(path), "text": content}
+
+
+def load_guides(role, skills=()):
+    return [read_guide(path) for path in guide_paths(role, skills)]
+
+
+def job_command(job_file, *args):
+    return shlex.join(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(job_file), *args])
+
+
+def render_start_request(assignment, job_file):
+    message = parse_message(assignment)
+    start = job_command(job_file, "start", "--assignment", message.message_id)
+    body = ("Run this command as your first action. Read the returned guides before acting on the assignment."
+            f"\n\n{start}")
+    return Message(message.kind, message.subject, message.job_item, message.message_id, message.sender,
+                   message.recipient, message.in_response_to, body).render()
+
+
 def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, job_file, plan,
                       core_id, project, workspace, context, action, done_when, skills, dependencies,
                       follows=None):
@@ -153,17 +188,9 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
     context = body_text(context, "Assignment context", optional=True)
     action = body_text(action, "Assignment action")
     done_when = body_text(done_when, "Assignment acceptance criteria")
-    if recipient.role not in ROLE_GUIDES:
-        raise ValueError(f"Unknown assignment role: {recipient.role}")
-    reading = dict.fromkeys([
-        REFERENCES / ROLE_GUIDES[recipient.role],
-        *(absolute_path(path, "Required reading") for path in skills),
-    ])
+    reading = guide_paths(recipient.role, skills)
     outcome_file = job_file.parent / f"{message_id}.outcome.md"
-    reply = shlex.join([
-        "uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(job_file),
-        "report", "--assignment", message_id, "--outcome-file", str(outcome_file),
-    ])
+    reply = job_command(job_file, "report", "--assignment", message_id, "--outcome-file", str(outcome_file))
 
     body = [
         f"Herdr core: {core_id}",
@@ -175,8 +202,7 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         *(f"- {path}" for path in reading),
         "",
         "Verify the sender, role, workspace, and write scope against the assigned plan section. "
-        "Use the specified revisions, sections, and inputs. Only the orchestrator dispatches work. "
-        "Report missing or conflicting inputs, including required reading, as BLOCKED. "
+        "Use the specified revisions, sections, and inputs. Report missing or conflicting inputs as BLOCKED. "
         "Consult hc --skill when you need to run direct hc commands.",
     ]
     if dependencies:
@@ -190,8 +216,8 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         "",
         f"Required final action: Write a concise outcome to {outcome_file}. Include the result, exact revision "
         "or artifact, checks and gaps, and any decision needed. Link longer evidence by exact path or revision. "
-        "Start blockers with BLOCKED and identify the needed input and any checkpoint. Include a Skills read "
-        "section with the material actually read. Run the reply command below and confirm delivery even for a "
+        "Start blockers with BLOCKED and identify the needed input and any checkpoint. "
+        "Run the reply command below and confirm delivery even for a "
         "blocker or an outcome with no changes.",
         "",
         reply,
@@ -200,16 +226,17 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
                    message_id, sender, recipient, follows, "\n".join(body)).render()
 
 
-def render_report(assignment, outcome):
+def render_report(assignment, outcome, *, require_skills_read=True):
     message = parse_message(assignment)
     if (message.kind == "WORKER_OUTCOME" or message.sender.role != "orchestrator"
             or message.recipient.role == "orchestrator" or message.sender.agent == message.recipient.agent
             or message.sender.terminal == message.recipient.terminal):
         raise ValueError("A report must respond to an orchestrator assignment")
     outcome = body_text(outcome, "Outcome")
-    skills = SKILLS_SECTION.search(outcome)
-    if skills is None or not ((skills.group("inline") or "").strip() or outcome[skills.end():].strip()):
-        raise ValueError("Outcome requires a Skills read section listing what was read")
+    if require_skills_read:
+        skills = SKILLS_SECTION.search(outcome)
+        if skills is None or not ((skills.group("inline") or "").strip() or outcome[skills.end():].strip()):
+            raise ValueError("Outcome requires a Skills read section listing what was read")
     item_id = message.job_item.split("/", 1)[1]
     return Message("WORKER_OUTCOME", f"{item_id} outcome", message.job_item, f"{message.message_id}.report",
                    message.recipient, message.sender, message.message_id, outcome).render()

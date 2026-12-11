@@ -12,6 +12,8 @@ from hc_watchdog import Config
 
 ROLES = {"orchestrator", "planner", "designer", "coder", "reviewer", "integrator"}
 WRITING_ROLES = {"coder", "integrator"}
+BLUEPRINT_VERSION = 2
+STAFFING_VERSION = 3
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -150,12 +152,30 @@ class JobSpec:
     slots: dict[str, Slot]
     items: dict[str, Item]
     max_parallel: int | None = None
+    version: int = 1
+    designer: str | None = None
+    reviewer: str | None = None
+
+    def designer_dependencies(self, item: Item) -> tuple[str, ...]:
+        if self.version < BLUEPRINT_VERSION:
+            return ()
+        return tuple(dep for dep in item.depends_on if self.items[dep].role == "designer")
+
+    def require_staffing(self):
+        if self.version < STAFFING_VERSION:
+            return
+        if not self.designer or not self.reviewer or not any(slot.role == "coder" for slot in self.slots.values()):
+            raise ValueError("Record the user-designated designer, reviewer, and coding worker slots before starting")
 
     @classmethod
     def load(cls, path: Path) -> JobSpec:
         raw = object_fields(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object),
                             "job manifest", required={"job_id", "project", "plan", "watchdog_config",
-                                                      "orchestrator", "slots", "items"}, optional={"max_parallel"})
+                                                      "orchestrator", "slots", "items"},
+                            optional={"max_parallel", "version", "designer", "reviewer"})
+        version = raw.get("version", 1)
+        if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION}:
+            raise ValueError("Unknown job manifest version")
         job_id = token(raw["job_id"], "job_id")
         project = absolute_path(raw["project"], "project")
         plan = absolute_path(raw["plan"], "plan")
@@ -176,11 +196,25 @@ class JobSpec:
                  for ident, value in raw["slots"].items()}
         if {ident for ident, slot in slots.items() if slot.role == "orchestrator"} != {orchestrator}:
             raise ValueError("The manifest must name exactly one orchestrator slot")
+        owners = {}
+        for role in ("designer", "reviewer"):
+            if role in raw:
+                name = token(raw[role], role)
+                if name != orchestrator and (name not in slots or slots[name].role != role):
+                    raise ValueError(f"The designated {role} must be the orchestrator or a {role} slot")
+                owners[role] = name
         items = {token(ident, "item ID"): Item.parse(value, ident) for ident, value in raw["items"].items()}
 
         for ident, item in items.items():
             if missing := set(item.depends_on) - items.keys():
                 raise ValueError(f"item {ident} has unknown dependencies: {', '.join(sorted(missing))}")
+            if (version >= BLUEPRINT_VERSION and item.role == "coder"
+                    and not any(items[dep].role == "designer" for dep in item.depends_on)):
+                raise ValueError(f"item {ident} must depend directly on a designer item")
+            if (version >= STAFFING_VERSION and item.role == "coder"
+                    and owners.get("reviewer") not in {None, orchestrator}
+                    and not any(items[dep].role == "reviewer" for dep in item.depends_on)):
+                raise ValueError(f"item {ident} must depend on brief approval by the designated reviewer")
         try:
             TopologicalSorter({ident: item.depends_on for ident, item in items.items()}).prepare()
         except CycleError as exc:
@@ -189,4 +223,5 @@ class JobSpec:
         max_parallel = raw.get("max_parallel")
         if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
             raise ValueError("max_parallel must be a positive integer")
-        return cls(job_id, project, plan, watchdog_config, config, orchestrator, slots, items, max_parallel)
+        return cls(job_id, project, plan, watchdog_config, config, orchestrator, slots, items,
+                   max_parallel, version, owners.get("designer"), owners.get("reviewer"))

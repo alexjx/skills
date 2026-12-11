@@ -126,6 +126,37 @@ class JobSpecTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dependency cycle"):
             self.load()
 
+    def test_version_two_requires_an_independent_designer_dependency(self):
+        self.manifest["version"] = 2
+        self.manifest["items"] = {
+            "design": self.item("planner"),
+            "code": self.item("coder", depends_on=["design"]),
+        }
+        with self.assertRaisesRegex(ValueError, "must depend directly on a designer item"):
+            self.load()
+        self.manifest["items"]["design"]["role"] = "designer"
+        result = self.load()
+        self.assertEqual(result.designer_dependencies(result.items["code"]), ("design",))
+
+    def test_staffing_accepts_named_owners_and_requires_separate_brief_approval(self):
+        self.manifest.update(version=3, designer="lead", reviewer="review-1")
+        self.manifest["slots"].update({
+            "review-1": {"role": "reviewer", "workspace": str(self.project)},
+            "coder-1": {"role": "coder", "workspace": str(self.project)},
+        })
+        self.manifest["items"] = {
+            "design": self.item("designer"),
+            "approval": self.item("reviewer", depends_on=["design"]),
+            "code": self.item("coder", depends_on=["design"]),
+        }
+        with self.assertRaisesRegex(ValueError, "must depend on brief approval by the designated reviewer"):
+            self.load()
+        self.manifest["items"]["code"]["depends_on"].append("approval")
+        self.load().require_staffing()
+        self.manifest["designer"] = "coder-1"
+        with self.assertRaisesRegex(ValueError, "designated designer must be the orchestrator or a designer slot"):
+            self.load()
+
     def test_rejects_unsupported_fields_and_values(self):
         for extra, error in [({"unexpected": True}, "Unknown fields"), ({"role": "writer"}, "Unknown slot"),
                              ({"launch": "codex"}, "must be an array"),

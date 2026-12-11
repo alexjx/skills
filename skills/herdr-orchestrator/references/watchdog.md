@@ -8,7 +8,7 @@ Reuse the watchdog configuration and state while the recorded core and orchestra
 
 ## Stop on completion or a human blocker
 
-- Verify the final result, sync linked checklist rows, and check off verified unlinked rows. Run `job complete --evidence 'verified revision and checks'`. The job tool checks the ledger and the watchdog verifies the completed checklist against its recorded hash.
+- Verify the final result against every current user requirement recorded in the plan. Sync linked checklist rows and check off verified unlinked rows. Run `job complete --evidence 'verified revision and checks'`. The job tool checks the ledger and the watchdog verifies the completed checklist against its recorded hash.
 - Run `job block --evidence 'specific human input needed'` when only human input can advance the job. After the watchdog exits and the blocker is resolved, run `job watchdog clear-block`, then `job watchdog start`.
 - Run `job watchdog stop` to cancel monitoring. Check the terminal and recorded decision with `job watchdog status` and `job status`.
 

@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import hc_protocol as protocol
+from hc_job import ASSIGNMENT_KINDS
 
 
 class ProtocolTests(unittest.TestCase):
@@ -39,10 +40,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(command, ["uv", "run", "--no-project", str(protocol.JOB_SCRIPT), "--job-file",
                                    str(self.job), "report", "--assignment", message.message_id,
                                    "--outcome-file", str(self.job.parent / "job-42.review.1.outcome.md")])
-        self.assertIn(str(protocol.SKILL), message.body)
-        self.assertIn("/skills/tdd/SKILL.md", message.body)
         self.assertIn("candidate: Head b01bc1; unit tests pass", message.body)
-        self.assertIn("Only the orchestrator dispatches work", message.body)
+
+    def test_assignment_reads_one_role_guide_and_requested_skills(self):
+        expected_guides = {
+            "coder": "roles/worker.md",
+            "reviewer": "roles/reviewer.md",
+            "planner": "planning-and-design.md",
+            "designer": "planning-and-design.md",
+            "integrator": "roles/reviewer.md",
+        }
+        extra_skill = Path("/skills/tdd/SKILL.md")
+        for role, kind in ASSIGNMENT_KINDS.items():
+            with self.subTest(role=role):
+                role_guide = protocol.REFERENCES / expected_guides[role]
+                args = self.assignment_args | {
+                    "recipient": protocol.Endpoint("worker-1", "t1b", role),
+                    "skills": [extra_skill, role_guide, extra_skill],
+                }
+                message = protocol.parse_message(protocol.render_assignment(kind, **args))
+                reading = message.body.split("Read first:\n", 1)[1].split("\n\n", 1)[0]
+                self.assertEqual(reading.splitlines(), [f"- {role_guide}", f"- {extra_skill}"])
+                self.assertTrue(role_guide.is_file())
 
     def test_report_swaps_route_and_links_to_the_assignment(self):
         result = "Approved head b01bc1.\n\nChecks passed.\n\n## Skills read\n\n- hc --skill"

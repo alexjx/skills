@@ -15,7 +15,14 @@ SKILLS_SECTION = re.compile(
     r"(?::\**[ \t]*(?P<inline>[^\n]*))?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-SKILL = Path(__file__).resolve().parents[1] / "SKILL.md"
+REFERENCES = Path(__file__).resolve().parents[1] / "references"
+ROLE_GUIDES = {
+    "coder": "roles/worker.md",
+    "reviewer": "roles/reviewer.md",
+    "planner": "planning-and-design.md",
+    "designer": "planning-and-design.md",
+    "integrator": "roles/reviewer.md",
+}
 JOB_SCRIPT = Path(__file__).resolve().with_name("hc_job.py")
 
 
@@ -146,7 +153,12 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
     context = body_text(context, "Assignment context", optional=True)
     action = body_text(action, "Assignment action")
     done_when = body_text(done_when, "Assignment acceptance criteria")
-    reading = list(dict.fromkeys([SKILL, *(absolute_path(path, "Required reading") for path in skills)]))
+    if recipient.role not in ROLE_GUIDES:
+        raise ValueError(f"Unknown assignment role: {recipient.role}")
+    reading = dict.fromkeys([
+        REFERENCES / ROLE_GUIDES[recipient.role],
+        *(absolute_path(path, "Required reading") for path in skills),
+    ])
     outcome_file = job_file.parent / f"{message_id}.outcome.md"
     reply = shlex.join([
         "uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(job_file),
@@ -161,11 +173,11 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         "",
         "Read first:",
         *(f"- {path}" for path in reading),
-        "- Run hc --skill and read its output. Report BLOCKED if required reading is unavailable.",
         "",
-        "Execution: Verify your sender, receiving role, and write scope against the job plan. "
-        "Do the assigned work yourself. Only the orchestrator dispatches work. Planners and designers "
-        "must never delegate any part of their assignment. Report scope conflicts or missing inputs as BLOCKED.",
+        "Verify the sender, role, workspace, and write scope against the assigned plan section. "
+        "Use the specified revisions, sections, and inputs. Only the orchestrator dispatches work. "
+        "Report missing or conflicting inputs, including required reading, as BLOCKED. "
+        "Consult hc --skill when you need to run direct hc commands.",
     ]
     if dependencies:
         body.extend(("", "Verified prerequisites:",
@@ -176,11 +188,11 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         f"Action: {action}",
         f"Done when: {done_when}",
         "",
-        f"Required final action: Write your outcome to {outcome_file}. Include the result, exact revision "
-        "or artifact, checks, and a Skills read section listing what you actually read, including hc --skill "
-        "if read. For a blocker, begin with BLOCKED and describe the obstacle and missing input. "
-        "Run the command even when the assignment required no changes. Confirm the returned delivery turn "
-        "before ending your turn.",
+        f"Required final action: Write a concise outcome to {outcome_file}. Include the result, exact revision "
+        "or artifact, checks and gaps, and any decision needed. Link longer evidence by exact path or revision. "
+        "Start blockers with BLOCKED and identify the needed input and any checkpoint. Include a Skills read "
+        "section with the material actually read. Run the reply command below and confirm delivery even for a "
+        "blocker or an outcome with no changes.",
         "",
         reply,
     ))

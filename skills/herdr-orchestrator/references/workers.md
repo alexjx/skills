@@ -21,7 +21,7 @@ A reset requires an approved command, a free worker, and evidence that the promp
 
 An implementation report ends the worker's turn. Keep its terminal bound, its session context intact, and its worktree available through [review, rework, and verified integration](job-schema.md#review-and-integration). Use that same session and worktree for requested changes.
 
-Once the reviewer records the integrated revision and verification results, the orchestrator reconciles the worker's assignments and confirms the session is idle, done, or already exited. For other roles, release the worker when its final handoff is verified and its role in the plan is complete.
+Once the integration owner records the integrated revision and verification results, the orchestrator reconciles the worker's assignments and confirms the session is idle, done, or already exited. For other roles, release the session when its final handoff is verified and its role in the plan is complete.
 
 1. Use `job worker <slot>` to confirm the terminal ID, launch or bind history, and assignment outcomes. Save any outstanding handoff evidence to the ledger or plan.
 2. Run `job release <slot>` to clear the binding and monitoring labels.

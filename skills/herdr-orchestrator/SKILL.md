@@ -12,7 +12,7 @@ If a saved assignment points here, use the [guide for your assigned role](refere
 
 Start a Herdr job only when the user explicitly asks to use Herdr. Every job assigns substantive work to at least one worker. Use Herdr for one substantial assignment or several independent assignments that can run in parallel. Handle a small standalone task in the current session.
 
-Only the orchestrator dispatches work. Read `hc --skill` and use the [job CLI](references/job-schema.md#job-cli). Keep one job ID, manifest, ledger, Markdown plan, and watchdog for the user's goal.
+Only the orchestrator dispatches work. Read `hc --skill` for command usage and follow [Wait for messages](#wait-for-messages) for Herdr job coordination. Use the [job CLI](references/job-schema.md#job-cli). Keep one job ID, manifest, ledger, Markdown plan, and watchdog for the user's goal.
 
 Run most jobs with the orchestrator and one or more implementation workers. As orchestrator, own [planning and design](references/planning-and-design.md), review the brief and candidate yourself, and integrate the approved revision. The worker implements, tests, and handles requested changes. Assign [review and integration](references/job-schema.md#review-and-integration) to another reviewer only when the approved plan names one.
 
@@ -29,4 +29,4 @@ On resumption, use `status`, the plan, and saved messages to reconcile open hand
 
 ## Wait for messages
 
-Finish unblocked reviews you own and dispatch eligible work before yielding. When progress depends on a worker, let the watchdog monitor and resume on the next notification. Follow the [recovery steps for each watchdog event](references/watchdog.md#behavior-and-recovery).
+Finish unblocked reviews you own and dispatch eligible work before yielding. When progress depends on a worker, yield and resume on the next worker report or watchdog notification. Skip `hc wait`, sleep, and polling for worker results. Follow the [recovery steps for each watchdog event](references/watchdog.md#behavior-and-recovery).

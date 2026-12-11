@@ -620,7 +620,8 @@ class Engine:
         self.state.update(working_reminder_attempted=True, working_reminders=number)
         self.save()
         skill = Path(__file__).resolve().parents[1] / "SKILL.md"
-        body = ("Stop polling worker status, terminals, or logs. Hand off implementation and debugging "
+        body = ("Skip hc wait for worker results. Stop polling worker status, terminals, or logs. "
+                "Hand off implementation and debugging "
                 f"to the assigned workers using the job plan at {self.cfg.plan} and your latest checkpoints. "
                 "Dispatch ready work before yielding, subject to the plan's review gate. "
                 "If all workers are inactive, reconcile their reports "

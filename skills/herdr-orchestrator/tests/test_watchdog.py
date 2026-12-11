@@ -273,12 +273,12 @@ class FileTests(unittest.TestCase):
         send.assert_called_once()
         message = send.call_args.args[0]
         self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", message)
+        self.assertIn("Skip hc wait for worker results.", message)
         self.assertIn("Stop polling worker status, terminals, or logs.", message)
         self.assertIn("Rely on incoming hc notification messages", message)
         self.assertIn("Hand off", message)
         self.assertIn("Dispatch ready work before yielding", message)
         self.assertIn("Re-read", message)
-        self.assertNotIn("hc wait", message)
         self.assertEqual(send.call_args.kwargs, {"statuses": w.WORKING_STATES})
         self.assertEqual(engine.state["working_reminders"], 1)
         self.assertEqual(engine.state["reminders"], 0)

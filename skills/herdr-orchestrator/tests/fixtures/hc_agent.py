@@ -24,6 +24,7 @@ notification_markers = {
     b"Type: PLAN_TASK": b"PLAN_TASK_RECEIVED",
     b"Type: DESIGN_TASK": b"DESIGN_TASK_RECEIVED",
     b"Type: IMPLEMENTATION_TASK": b"IMPLEMENTATION_TASK_RECEIVED",
+    b"Type: REVIEW_REQUEST": b"REVIEW_REQUEST_RECEIVED",
     b"Type: WORKER_OUTCOME": b"WORKER_OUTCOME_RECEIVED",
 }
 while True:
@@ -51,6 +52,8 @@ while True:
         if marker and (b"\r" in chunk or b"\n" in chunk):
             with a.received.open("ab") as stream:
                 stream.write(buffer + b"\n")
+            if marker == b"REVIEW_REQUEST_RECEIVED":
+                marker += b" " + buffer.split(b"Message ID: ", 1)[1].splitlines()[0]
             os.write(sys.stdout.fileno(), b"\r\n" + marker + b"\r\n")
             buffer = b""
             working_until = time.monotonic() + 1

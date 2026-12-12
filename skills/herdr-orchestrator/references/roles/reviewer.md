@@ -18,5 +18,5 @@ The user designates the reviewer, who owns both review and integration. Personal
 ## Integrate the approved candidate
 
 1. Confirm that approval identifies the exact candidate and that the target matches the approved plan. Integrate that revision within the assigned write scope.
-2. Run the required checks in the integration workspace. If integration requires a candidate change, report the conflict and the needed decision or correction to the orchestrator for rework and review.
+2. Run essential checks that focused tests cannot establish in the integration workspace. Record deferred exhaustive checks, their owner and verification phase. If integration requires a candidate change, report the conflict and the needed decision or correction to the orchestrator for rework and review.
 3. Record the source revision, integrated revision, and check results. Verified integration is the handoff for the orchestrator to close the implementation worker.

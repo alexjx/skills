@@ -2,93 +2,82 @@
 
 ## Job CLI
 
-Use the script in this skill's `scripts/` directory. In the examples below, `job` stands for this command with the absolute path to the job manifest.
+Use this skill's script with an absolute manifest path. Examples abbreviate this command to `job`.
 
 ```sh
 uv run --no-project /abs/skills/herdr-orchestrator/scripts/hc_job.py --job-file /project/.agents/tasks/job-42/job.json
 ```
 
-After the user designates the roles, create a Markdown plan file inside the project and initialize the job with the designated orchestrator's local terminal ID.
+Create the Markdown plan in the project. Keep job files outside worker write scopes. Initialize from the designated orchestrator terminal.
 
 ```sh
 job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md --orchestrator lead --terminal t58
 ```
 
-`init` records the live core and orchestrator workspace and creates the ledger and watchdog configuration beside the manifest. Keep the manifest and ledger outside worker write scopes. Record the role designations below, then run `job start` in the orchestrator terminal to load the guides for the roles it holds. Add the checklist and the agreed items before running `job lint`. Use `job status` to inspect work and worker eligibility.
-
-For an existing Markdown job, resolve outstanding legacy handoffs using their original messages and artifacts before switching to the ledger. Pass the existing config to `init --watchdog-config` to reuse its watchdog and retain its run ID and decision history. Enter remaining items in the manifest and carry forward previously verified artifacts as inputs. Keep the prior records with the plan.
+Set the owners and slots in the generated manifest, then run `job start`. After planning, add designs and outcomes. Rerun `job start` if you add local design readings. Run `job scaffold` to append missing stage checklist links, then `job lint`. Repeat after adding outcomes. Preserve user acceptance checks as separate plan rows.
 
 ## Manifest
 
-Set `designer` and `reviewer` to the slot IDs designated by the user. Either may point to the `orchestrator` slot. Add one `coder` slot per designated coding worker. The CLI checks these choices at `job start`. This example names a separate designer and one coding worker, with the orchestrator serving as reviewer.
+Merge these fields into the generated version 4 manifest. Preserve job identity, paths and the orchestrator slot. This example gives the lead design duties and a separate reviewer all three review stages.
 
 ```json
 {
-  "version": 3,
-  "designer": "designer-1",
-  "reviewer": "lead",
-  "max_parallel": 1,
+  "designer": "lead",
+  "reviewer": "check",
+  "max_parallel": 2,
   "slots": {
     "lead": {"role": "orchestrator", "workspace": "/project"},
-    "designer-1": {
-      "role": "designer",
-      "workspace": "/project/worktrees/designer-1",
-      "launch": ["codex", "--no-daemon"],
-      "write_scope": "/project/.agents/tasks/job-42/cache-blueprint.md"
+    "check": {
+      "role": "reviewer", "workspace": "/project/worktrees/integration",
+      "write_scope": "Integration branch and tests"
     },
     "coder-1": {
-      "role": "coder",
-      "workspace": "/project/worktrees/coder-1",
-      "launch": ["codex", "--no-daemon"],
-      "reset": "/new",
+      "role": "coder", "workspace": "/project/worktrees/cache",
+      "launch": ["codex", "--no-daemon"], "reset": "/new",
       "write_scope": "src/cache and its tests"
     }
   },
   "items": {
-    "cache-design": {
-      "role": "designer",
-      "writes": true,
-      "context": "Inspect base 4bd7121 and the Cache requirements section in the plan.",
-      "action": "Design the cache invalidation architecture, contracts, component responsibilities, data flow, and worker scope.",
-      "done_when": "Report the absolute path to cache-blueprint.md with implementation direction and acceptance checks."
-    },
-    "cache-implementation": {
-      "role": "coder",
-      "depends_on": ["cache-design"],
-      "context": "Start at 4bd7121. Use the Cache requirements section in the plan and the verified Cache invalidation blueprint.",
-      "action": "Wire cache invalidation into the update and delete paths and run the blueprint checks.",
-      "done_when": "Reads after an update return the new value, and reads after a deletion miss the cache. Report the candidate commit and check results."
+    "design": {
+      "role": "designer", "writes": true,
+      "context": "Inspect base 4bd7121 and the Cache requirements in the plan.",
+      "action": "Design invalidation contracts, data flow, responsibilities and checks.",
+      "done_when": "Provide a blueprint with Shared and Storage sections."
+    }
+  },
+  "outcomes": {
+    "cache": {
+      "design": "design", "worker": "coder-1", "sections": ["Storage"],
+      "context": "Start at 4bd7121. Follow the Cache requirements.",
+      "action": "Wire invalidation into update and delete paths and test both.",
+      "done_when": "Reads after update return new values and reads after deletion miss. Report revision and checks."
     }
   }
 }
 ```
 
-Every `coder` item in a new job must depend directly on a `designer` item. When `designer` names the orchestrator, keep the design item and record its blueprint with `job record-blueprint` in the orchestrator terminal. For a separate designer, use `job resolve` on the design assignment. Both commands take the blueprint's absolute file path inside the project in `--artifact`. The ledger captures the verified contents and supplies them to dependent assignments. Earlier manifest versions can resume under their recorded rules.
+Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Bind existing terminals or supply approved `launch` arrays. Keep concurrent writers in separate worktrees within the project. Set `max_parallel` for delegated assignments.
 
-Use `depends_on` for required predecessors, `inputs` for required paths, and `skills` for absolute paths to required readings. Coder items write by default. Use `writes: true` and an approved write scope for a designer writing a blueprint or a separate reviewer integrating a candidate. Keep concurrent writers in separate worktrees under the project prefix. Schedule one integration at a time.
+Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required readings. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
-### Plan checklist
+Use `depends_on` on outcomes for other outcomes that must be integrated first. Give independent outcomes the same `integration_group` ID for one integration after all reviews. Otherwise the reviewer integrates one outcome at a time. Keep generated stage IDs unique and within 64 characters.
 
-Link assignment rows to their items with `<!-- hc:item <item> -->`. Track the orchestrator's review and integration in the same plan.
+## Stages
 
-```markdown
-- [ ] Produce and verify the cache blueprint <!-- hc:item cache-design -->
-- [ ] Approve the cache implementation brief before dispatch
-- [ ] Implement and test cache invalidation <!-- hc:item cache-implementation -->
-- [ ] Review and approve the exact candidate revision
-- [ ] Integrate the approved revision and verify the result
-```
+| Stage ID | Owner | Verified artifact |
+| --- | --- | --- |
+| `design` | Designer | Absolute blueprint path inside the project |
+| `cache.approve` | Reviewer | Approved brief identifier |
+| `cache` | Coding worker | Candidate revision |
+| `cache.review` | Reviewer | Approved candidate revision |
+| `cache.integrate` or `<group>.integrate` | Reviewer | Integrated revision with sources and checks in evidence |
 
-### Separate reviewer
+`job status` counts integrated outcomes and shows each unfinished outcome's first outstanding stage. `ready` lists dispatch options, `local` lists orchestrator duties. Verified stage commands return `unlocked` for stages whose dependencies just cleared. Check worker availability before dispatch. When `check_context` appears, inspect the terminal and verify the context for that stage. Use `job item <stage>` for dependencies and brief details, `job status --full` for worker context, eligibility reasons and evidence. Use `job sync-checklist` to project verified stages onto linked rows. The orchestrator checks unlinked requirements separately.
 
-For a separate reviewer, create three `reviewer` items assigned to the same slot. Make brief approval depend on the designer item. Make implementation depend on both the designer item and brief approval. Make candidate review depend on implementation, then make integration depend on review. Use `writes: true` for integration and give the reviewer an approved integration workspace and write scope. Use `job context <slot> --item <item> --evidence '<observation>'` when switching the reviewer between items.
+## Work item sizing
 
-See the [assignment workflow](assignments.md) for dispatch, review, recovery, and session closure. Previously dispatched assignments keep their saved reply format.
+Give each worker one independently verifiable change. Include the owning component, inputs, dependencies, implementation direction, wiring, focused tests, tightly coupled documentation and expected evidence. Split at ownership or dependency boundaries where handoffs justify the overhead.
 
-### Work item sizing
+## Existing jobs
 
-Give each implementation worker one coherent change they can complete and verify end to end. Define the owning component, scope, inputs, dependencies, deliverable, and completion criteria. A standalone assignment justifies a separate worker when the complete outcome warrants the setup, handoff, and review.
-
-Keep implementation, required wiring, focused unit tests, and tightly coupled documentation in the same assignment. Track related steps on its checklist. The worker writes and runs tests for the main behavior and reports the candidate revision and results together.
-
-Split at an ownership or dependency boundary when each piece has a defined handoff and an independently verifiable result. Use parallel slots for changes that can proceed independently within their write scopes. For example, keep a cache invalidation fix, its call-site wiring, and regression tests together. An independently testable change to another subsystem can run alongside it within its own write scope.
+Resume versions 1–3 under their saved item definitions, checklist links and reply formats. Keep manual review and integration rows for combined roles. For pre-ledger jobs reconcile outstanding messages first, retain the original plan and records, and use `init --watchdog-config` to adopt the existing watchdog. Carry verified artifacts forward as inputs.

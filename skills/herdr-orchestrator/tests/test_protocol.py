@@ -59,9 +59,33 @@ class ProtocolTests(unittest.TestCase):
                     "skills": [extra_skill, role_guide, extra_skill],
                 }
                 message = protocol.parse_message(protocol.render_assignment(kind, **args))
-                reading = message.body.split("Read first:\n", 1)[1].split("\n\n", 1)[0]
+                reading = message.body.split("Snapshots supplied by job start:\n", 1)[1].split("\n\n", 1)[0]
                 self.assertEqual(reading.splitlines(), [f"- {role_guide}", f"- {extra_skill}"])
                 self.assertTrue(role_guide.is_file())
+
+    def test_scoped_blueprint_preserves_shared_and_selected_subtrees(self):
+        preamble = "Pinned baseline\n"
+        shared = "## Shared\nContracts\n### API\nPayload\n"
+        worker = "## Cache ##\n### Wiring\nUpdate paths\n### Tests\nRun checks\n"
+        guide = {"path": "/snapshot.md", "text": preamble + shared + "## Other\nSkip\n" + worker + "# Appendix\n"}
+        self.assertEqual(protocol.scoped_blueprint(guide, ["Cache", "Wiring"]),
+                         {"path": guide["path"], "text": preamble + shared + worker})
+        self.assertEqual(protocol.scoped_blueprint(guide, []), guide)
+        self.assertIn("Skip", guide["text"])
+
+    def test_scoped_blueprint_ignores_fenced_headings(self):
+        for marker in ("````", "~~~~"):
+            with self.subTest(marker=marker):
+                sample = f"## Cache\n{marker}md\n## Other\n{marker[:3]}\n## Cache\n{marker}\n"
+                guide = {"path": "/snapshot.md", "text": sample + "## Other\nSkip\n"}
+                self.assertEqual(protocol.scoped_blueprint(guide, ["Cache"])["text"], sample)
+
+    def test_scoped_blueprint_rejects_unknown_or_ambiguous_heading(self):
+        guide = {"path": "/snapshot.md", "text": "# Cache\n## Cache\n"}
+        with self.assertRaisesRegex(ValueError, "Missing.*Other"):
+            protocol.scoped_blueprint(guide, ["Other"])
+        with self.assertRaisesRegex(ValueError, "Ambiguous.*Cache"):
+            protocol.scoped_blueprint(guide, ["Cache"])
 
     def test_report_swaps_route_and_links_to_the_assignment(self):
         result = "Approved head b01bc1.\n\nChecks passed.\n\n## Skills read\n\n- hc --skill"

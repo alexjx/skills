@@ -426,7 +426,7 @@ class FileTests(unittest.TestCase):
         self.assertIn("Message ID: run-1.watchdog.2", sends[1])
 
     def test_idle_reminder_retries_after_definite_preflight_rejection(self):
-        cfg = w.dataclasses.replace(self.config, idle_seconds=20, cooldown_seconds=30)
+        cfg = w.dataclasses.replace(self.config, idle_seconds=20, cooldown_seconds=600, max_reminders=1)
         engine = w.Engine(cfg)
         idle = {"t1": "idle", "t2": "idle"}
         with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("status changed"), {"turn": 1}]) as send:
@@ -434,9 +434,32 @@ class FileTests(unittest.TestCase):
             engine.step(idle, 10, send)
             with self.assertRaises(w.DeliveryNotAttempted):
                 engine.step(idle, 20, send)
+            state = w.load_state(cfg)
+            self.assertFalse(state["pending"])
+            self.assertEqual((state["last_sent_wall"], state["idle_attempts"], state["reminders"]), (0, 0, 0))
             for now in [30, 40, 50]:
                 engine.step(idle, now, send)
             self.assertEqual(send.call_count, 2)
+            self.assertEqual(engine.state["idle_attempts"], 1)
+
+    def test_completed_run_releases_only_its_own_orchestrator(self):
+        for decision, owner, release in [("complete", "t1", True), ("complete", "t3", False),
+                                         ("blocked", "t1", False)]:
+            w.write_decision(self.config, decision, "recorded evidence")
+            with self.subTest(decision=decision, owner=owner), \
+                    patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), \
+                    patch.object(w.signal, "signal"), \
+                    patch.object(w.HC, "verify_core"), \
+                    patch.object(w.HC, "list_terminals", return_value=[
+                        {"address": owner, "state": "live"}]) as members, \
+                    patch.object(w.HC, "call") as call:
+                self.assertEqual(w.run(self.config), 0 if decision == "complete" else 2)
+                if decision == "complete":
+                    members.assert_called_once_with(labels={"watchdog-job": "run-1"})
+                if release:
+                    call.assert_called_once_with(["label", "--json", "t1", "watchdog-job="])
+                else:
+                    call.assert_not_called()
 
     def test_completion_decision_stops_watchdog_while_orchestrator_is_working(self):
         engine = w.Engine(self.config)

@@ -155,6 +155,38 @@ def load_guides(role, skills=()):
     return [read_guide(path) for path in guide_paths(role, skills)]
 
 
+def scoped_blueprint(guide, sections):
+    """Select named Markdown subtrees from the verified snapshot in source order."""
+    if not sections:
+        return guide
+    wanted = set(sections) | {"Shared"}
+    found = set()
+    selected = []
+    depth = 7  # Keep the preamble until the first heading of any level.
+    fence = None
+    for line in guide["text"].splitlines(keepends=True):
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*\s*", line):
+                fence = None
+        elif marker := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = marker[1]
+        elif heading := re.match(r" {0,3}(#{1,6})(?=\s|$)(.*)", line):
+            level = len(heading[1])
+            name = re.sub(r"\s+#+\s*$", "", heading[2]).strip()
+            if level <= depth:
+                depth = 0
+            if name in wanted:
+                if name in found:
+                    raise ValueError(f"Ambiguous blueprint heading: {name}")
+                found.add(name)
+                depth = depth or level
+        if depth:
+            selected.append(line)
+    if missing := set(sections) - found:
+        raise ValueError("Missing blueprint headings: " + ", ".join(sorted(missing)))
+    return {"path": guide["path"], "text": "".join(selected)}
+
+
 def job_command(job_file, *args):
     return shlex.join(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(job_file), *args])
 
@@ -198,12 +230,11 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         f"Workspace: {workspace}",
         f"Job plan: {plan}",
         "",
-        "Read first:",
+        "Snapshots supplied by job start:",
         *(f"- {path}" for path in reading),
         "",
         "Verify the sender, role, workspace, and write scope against the assigned plan section. "
-        "Use the specified revisions, sections, and inputs. Report missing or conflicting inputs as BLOCKED. "
-        "Consult hc --skill when you need to run direct hc commands.",
+        "Use the supplied revisions and sections. Report missing or conflicting inputs as BLOCKED.",
     ]
     if dependencies:
         body.extend(("", "Verified prerequisites:",

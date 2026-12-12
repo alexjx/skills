@@ -1,43 +1,42 @@
 ---
 name: herdr-orchestrator
-description: Coordinate explicitly requested Herdr jobs from worker assignment through review, integration, and closure.
+description: Coordinate explicitly requested Herdr jobs through design, implementation, review, integration, and closure.
 disable-model-invocation: true
 ---
 
 # Herdr orchestrator
 
-If a saved assignment points here, use the [guide for your assigned role](#roles) and the reply command from that assignment. For a saved planner assignment, use [Plan the job](#plan-the-job).
+For a saved assignment use its opening and reply commands and the [assigned role](#roles). Legacy planners follow [Plan the job](#plan-the-job).
 
 ## Set up or resume a job
 
-Start a Herdr job only when the user explicitly asks to use Herdr. Every job assigns substantive work to at least one worker. Use Herdr for one substantial assignment or several independent assignments that can run in parallel. Handle a small standalone task in the current session.
+Start only on explicit request for Herdr. Delegate at least one substantial implementation outcome. Handle small standalone tasks in the current session.
 
-Before initializing a new job, explicitly ask the user to designate the orchestrator, designer, reviewer, and coding workers. The user may name the orchestrator as designer, reviewer, or both. Wait for the user to fill any open roles before starting. On resumption, use the recorded designations and ask about any change in ownership.
+Before initialization ask the user to designate all four roles. The orchestrator may also design, review, or both. Wait for open roles to be filled. On resume keep recorded designations and ask about ownership changes.
 
-Read `hc --skill` for command usage and follow [Wait for messages](#wait-for-messages) for Herdr job coordination. Record the user's role choices in the [job manifest](references/job-schema.md#manifest), then run `job start` in the orchestrator terminal before planning or resuming coordination. Keep one job ID, manifest, ledger, Markdown plan, and watchdog for the user's goal.
+Follow the [job CLI](references/job-schema.md#job-cli) to initialize one manifest, ledger, Markdown plan and watchdog per goal. Record designations, then run `job start` in the orchestrator terminal before planning or resuming. It returns additional role guides. Consult `hc --skill` only for unfamiliar direct Herdr operations.
 
 ## Roles
 
 | Role | Owns |
 | --- | --- |
-| Orchestrator | Requirements, planning, dispatch, and job completion. Takes design or review duties when designated. |
-| [Designer](references/roles/designer.md) | Architecture, interfaces, components, data flow, workflows, and scoped implementation blueprints. |
-| [Coding worker](references/roles/worker.md) | Implementation, wiring, tests, and requested code fixes. |
-| [Reviewer](references/roles/reviewer.md) | Brief approval, candidate review, integration, and verification. |
+| Orchestrator | Requirements, planning, coordination, acceptance and closure |
+| [Designer](references/roles/designer.md) | Architecture, blueprint, design changes and their impact |
+| [Coding worker](references/roles/worker.md) | Implementation, wiring, focused tests and fixes |
+| [Reviewer](references/roles/reviewer.md) | Brief approval, candidate review, integration and essential checks |
 
 ## Plan the job
 
-Record the original requirements, outcomes, scope, and acceptance checks. Agree on concurrency and escalation. [Staff the approved slots](references/assignments.md#staff-the-roles) and record assignment dependencies in the manifest. [Verify watchdog readiness](references/watchdog.md#orchestrator-setup) before dispatch.
+Preserve user instructions and clarifications, scope, outcomes and acceptance checks in the plan. Agree on concurrency and escalation. [Staff the roles](references/assignments.md#staff-the-roles), [declare outcomes](references/job-schema.md#manifest) and run `job scaffold` and `job lint`. [Verify watchdog readiness](references/watchdog.md#orchestrator-setup) before dispatch.
 
-On resumption, use `status`, the plan, and saved messages to reconcile open handoffs and write ownership before reassigning work.
+On resume reconcile active handoffs, workers and write ownership from `job status --full`, saved messages and the plan before reassigning.
 
 ## Dispatch and verify
 
-1. Run `status` at job start, after each report, and on recovery. Check [work item sizing](references/job-schema.md#work-item-sizing) before accepting a plan or dispatching a new or revised item.
-2. [Complete design, verify the blueprint, and dispatch approved coding briefs](references/assignments.md#prepare-and-dispatch). Refill eligible slots as work becomes ready.
-3. [Resolve handoffs](references/assignments.md#resolve-handoffs), route [open design decisions](references/assignments.md#design-questions-and-revisions) to the designer, and [review and integrate](references/assignments.md#review-and-integrate) the exact candidate. If `status` reports stalled work, inspect prior attempts and change approach or report the blocker.
-4. After verified integration, [close workers](references/assignments.md#close-a-worker) and follow the [completion procedure](references/watchdog.md#stop-on-completion-or-a-human-blocker). Publishing and merging require user authorization.
+1. Use `job status` at startup and when newly `unlocked` stages or worker availability need clarification. Check [work item sizing](references/job-schema.md#work-item-sizing) and [prepare and dispatch](references/assignments.md#prepare-and-dispatch) eligible work. Finish local stages you own.
+2. [Resolve handoffs](references/assignments.md#resolve-handoffs). Inspect attempts for stalled work and change approach or report the blocker. Coordinate [design revisions](references/assignments.md#design-questions-and-revisions) explicitly.
+3. [Review and integrate](references/assignments.md#review-and-integrate) exact revisions. [Close workers](references/assignments.md#close-a-worker) after verified integration. Check every requirement and [complete the job](references/watchdog.md#stop-on-completion-or-a-human-blocker). Publishing and merging require user authorization.
 
 ## Wait for messages
 
-Finish unblocked reviews you own and dispatch eligible work before yielding. When progress depends on a worker, yield and resume on the next worker report or watchdog notification. Skip `hc wait`, sleep, and polling for worker results. Follow the [recovery steps for each watchdog event](references/watchdog.md#behavior-and-recovery).
+Dispatch eligible work before yielding. When progress depends on a worker, yield and resume on a report or [watchdog event](references/watchdog.md#behavior-and-recovery). Skip `hc wait`, sleep and polling for worker results.

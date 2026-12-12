@@ -156,6 +156,8 @@ def run():
     assert "reviewer 1 / 1" in log_words, log
     assert f"reviewer blocked {agents[1]}" in log_words, log
     hc("label", watcher, "watchdog-job=")
+    # The following standalone scenarios reuse the completed run's terminals.
+    hc("label", agents[0], label)
     Path(cfg["completion"]).unlink()
     plan.write_text("- [x] Implement\n- [ ] Verify human decision\n")
     controls[0].write_text("blocked")
@@ -281,8 +283,9 @@ def run_job_cli(*, combined=False):
 
     job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
     spec = json.loads(manifest.read_text())
-    spec.update(designer="lead" if combined else "designer", reviewer="lead")
-    roles = ("coder",) if combined else ("designer", "coder")
+    assert spec["version"] == 4
+    spec.update(designer="lead" if combined else "designer", reviewer="lead" if combined else "reviewer")
+    roles = ("coder",) if combined else ("designer", "coder", "reviewer")
     for role in roles:
         workspace = folder / role
         workspace.mkdir()
@@ -292,11 +295,14 @@ def run_job_cli(*, combined=False):
                                "launch": [sys.executable, str(FIXTURE), str(control), str(workspace / "received")]}
     spec["items"]["design"] = {"role": "designer", "context": "Design the change", "writes": True,
                                "action": "Return the blueprint", "done_when": "The blueprint is available"}
-    spec["items"]["implement"] = {"role": "coder", "depends_on": ["design"], "context": "Use the verified blueprint",
-                                  "action": "Implement the blueprint", "done_when": "The checks pass"}
+    spec["outcomes"]["implement"] = {"design": "design", "worker": "coder", "context": "Use the verified blueprint",
+                                     "action": "Implement the blueprint", "done_when": "The checks pass"}
     manifest.write_text(json.dumps(spec))
     guides = [Path(guide["path"]).name for guide in job("start")["guides"]]
-    assert guides == (["SKILL.md", "designer.md", "reviewer.md"] if combined else ["SKILL.md", "reviewer.md"])
+    assert guides == (["designer.md", "reviewer.md"] if combined else [])
+    job("scaffold")
+    job("scaffold")
+    assert plan.read_text().count("<!-- hc:item ") == 5
     started = job("watchdog", "start")
     watcher = started["terminal"]
     terminals.append(watcher)
@@ -313,12 +319,30 @@ def run_job_cli(*, combined=False):
     def open_assignment(item, role, marker):
         assignment = job("dispatch", item, "--to", role)["message_id"]
         worker = workers[role]
+        if role == "reviewer":
+            marker += " " + assignment
         hc("wait", worker, "--output", marker, "--timeout", "10")
         assert assignment.encode() in (folder / role / "received").read_bytes()
         notice = job("message", assignment)["text"]
         assert "Action:" not in notice
         opened = json.loads(command(shlex.split(notice.splitlines()[-1]), caller=worker))
         return assignment, opened
+
+    def review(item, artifact, evidence):
+        if combined:
+            job("record-review", item, "--artifact", artifact, "--evidence", evidence)
+            return
+        reviewer = workers["reviewer"]
+        wait_state(reviewer, "idle")
+        job("context", "reviewer", "--item", item, "--evidence", "Reviewer ready for this handoff")
+        assignment, opened = open_assignment(item, "reviewer", "REVIEW_REQUEST_RECEIVED")
+        assert opened["guides"][0]["path"].endswith("roles/reviewer.md")
+        if item == "implement.integrate":
+            assert f"Write scope: {folder / 'reviewer'}" in opened["assignment"]
+        reply = shlex.split(opened["assignment"].splitlines()[-1])
+        Path(reply[-1]).write_text(f"{artifact} {evidence}\n")
+        assert json.loads(command(reply, caller=reviewer))["message_id"] == f"{assignment}.report"
+        job("resolve", assignment, "verified", "--artifact", artifact, "--evidence", evidence)
 
     blueprint = (folder if combined else folder / "designer") / "blueprint.md"
     blueprint.write_text("# Verified blueprint\n")
@@ -339,6 +363,8 @@ def run_job_cli(*, combined=False):
         assert json.loads(command(design_reply, caller=workers["designer"]))["turn"] == delivered["turn"]
         job("resolve", design, "verified", "--artifact", str(blueprint), "--evidence", "Verified blueprint contents")
 
+    assert "implement" not in job("status")["ready"]
+    review("implement.approve", "implement", "Approved the implementation brief")
     assert job("status")["ready"] == {"implement": ["coder"]}
     implementation, opened_code = open_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
     assert opened_code["guides"][1] == {"path": str(blueprint), "text": blueprint.read_text()}
@@ -346,19 +372,29 @@ def run_job_cli(*, combined=False):
     Path(code_reply[-1]).write_text("Candidate abc123\n")
     assert json.loads(command(code_reply, caller=workers["coder"]))["message_id"] == f"{implementation}.report"
     job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
-    assert job("sync-checklist")["updated"] == ["design", "implement"]
-    assert plan.read_text().count("- [x]") == 2
+    review("implement.review", "abc123", "Approved exact candidate abc123")
+    review("implement.integrate", "def456", "Integrated abc123 at def456 and verified the result")
+    assert set(job("sync-checklist")["updated"]) == {
+        "design", "implement.approve", "implement", "implement.review", "implement.integrate"
+    }
+    assert plan.read_text().count("- [x]") == 5
     for role in workers:
+        wait_state(workers[role], "idle")
         job("release", role)
-        assert [event["action"] for event in job("worker", role)["events"]] == ["launched", "context", "released"]
-    assert job("status")["unbound_slots"] == sorted(roles)
-    job("complete", "--evidence", "Verified synthetic design and implementation handoffs")
+        contexts = 4 if role == "reviewer" else 1
+        assert [event["action"] for event in job("worker", role)["events"]] == (
+            ["launched"] + ["context"] * contexts + ["released"]
+        )
+    assert job("status", "--full")["unbound_slots"] == sorted(roles)
+    job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
     hc("wait", watcher, "--timeout", "15")
     assert hc("get", watcher)["exit_code"] == 0
+    assert "watchdog-job" not in hc("get", lead)["labels"]
     print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],
                       "checks": ["design staffing", "verified blueprint delivered at coder start",
                                  "role guides and assignment opening", "generated reply", "item verification",
-                                 "linked checklist", "worker release", "job completion"]}))
+                                 "brief approval", "candidate review", "integration", "idempotent checklist scaffold",
+                                 "worker release", "job completion", "orchestrator label release"]}))
 
 
 try:

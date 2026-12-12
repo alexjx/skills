@@ -14,7 +14,8 @@ from hc_protocol import parse_message
 from hc_watchdog import AgentObservation, read_decision
 
 
-class JobTests(unittest.TestCase):
+class JobFixture(unittest.TestCase):
+    legacy = False
     def setUp(self):
         caller = patch.dict("os.environ", {"HC_TERMINAL_ID": "t1"})
         caller.start()
@@ -48,6 +49,17 @@ class JobTests(unittest.TestCase):
             "implement": {"role": "coder", "context": "Cache", "action": "Implement", "done_when": "Tests pass",
                           "depends_on": ["design"]},
         })
+        implementation = self.manifest["items"]["implement"]
+        if self.legacy:
+            self.manifest.pop("outcomes")
+            self.manifest["version"] = 3
+            ledger = state_path(self.path)
+            ledger.write_text(json.dumps({**json.loads(ledger.read_text()), "version": 3}))
+        else:
+            self.manifest["items"].pop("implement")
+            implementation.pop("role")
+            implementation.pop("depends_on")
+            self.manifest["outcomes"]["implement"] = dict(implementation, design="design", worker="coder")
         job = self.load()
         job.start()
         job.bind("designer", "t2")
@@ -66,6 +78,11 @@ class JobTests(unittest.TestCase):
             job.report(ident, "Completed and verified")
         job.resolve(ident, "verified", "Evidence inspected", artifact, False, False)
         return ident
+
+
+
+class JobTests(JobFixture):
+    legacy = True
 
     def test_dependencies_and_linked_checklist_through_completion_and_recovery(self):
         job = self.load()
@@ -146,7 +163,7 @@ class JobTests(unittest.TestCase):
             job.dispatch("design", "designer")
         guides = job.start()["guides"]
         self.assertEqual([Path(guide["path"]).name for guide in guides],
-                         ["SKILL.md", "reviewer.md"])
+                         ["reviewer.md"])
         with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
             with self.assertRaisesRegex(ValueError, "assigned Herdr terminal t1"):
                 job.dispatch("design", "designer")
@@ -195,7 +212,7 @@ class JobTests(unittest.TestCase):
         self.manifest["designer"] = "lead"
         job = self.load()
         self.assertEqual([Path(guide["path"]).name for guide in job.start()["guides"]],
-                         ["SKILL.md", "designer.md", "reviewer.md"])
+                         ["designer.md", "reviewer.md"])
         with self.assertRaisesRegex(ValueError, "unverified dependencies: design"):
             job.dispatch("implement", "coder")
         result = execute(job, SimpleNamespace(command="record-blueprint", item="design",
@@ -249,3 +266,154 @@ class JobTests(unittest.TestCase):
         self.assertIn(b"- [x] Sample", self.plan.read_bytes())
         self.assertEqual(self.plan.stat().st_mode & 0o777, 0o644)
         self.assertTrue(state_path(self.path).exists())
+
+
+class OutcomeTests(JobFixture):
+    def test_scaffold_and_local_review(self):
+        self.plan.write_text("# Cache requirements\n")
+        job = self.load()
+        self.assertEqual(len(job.scaffold()["added"]), 5)
+        self.assertEqual(job.scaffold()["added"], [])
+        self.assertTrue(self.plan.read_text().startswith("# Cache requirements"))
+        self.verify(job, "design", "designer", str(self.blueprint))
+        self.assertEqual(job.status()["local"], ["implement.approve"])
+        self.assertEqual(job.item_detail("implement.approve")["brief"]["action"], "Implement")
+        with self.assertRaisesRegex(ValueError, "unverified dependencies"):
+            job.dispatch("implement", "coder")
+        job.record_local("implement.approve", "implement", "Brief accepted", "reviewer")
+        self.verify(job, "implement", "coder", "abc")
+        with self.assertRaisesRegex(ValueError, "Unverified dependencies"):
+            job.record_local("implement.integrate", "def", "Premature", "reviewer")
+        self.assertEqual(job.compact(job.status())["outcomes"]["implement"], ["review", "ready"])
+        job.record_local("implement.review", "abc", "Approved abc", "reviewer")
+        with self.assertRaisesRegex(ValueError, "Verify all"):
+            job.decide("complete", "Premature")
+        job.record_local("implement.integrate", "def", "Integrated abc, smoke test passed", "reviewer")
+        self.assertEqual(job.compact(job.status())["progress"], "1/1")
+        self.assertEqual(len(job.sync_checklist()["updated"]), 5)
+        job.decide("complete", "Requirements checked")
+
+    def test_shared_design_group_and_downstream_dependency(self):
+        outcomes = self.manifest["outcomes"]
+        outcomes["implement"]["integration_group"] = "batch"
+        outcomes["api"] = dict(outcomes["implement"], action="API")
+        outcomes["docs"] = dict(outcomes["api"], integration_group="docs", depends_on=["api", "implement"])
+        job = self.load()
+        self.assertEqual(job.spec.items["batch.integrate"].depends_on, ("implement.review", "api.review"))
+        self.assertEqual(job.spec.items["docs"].depends_on.count("batch.integrate"), 1)
+        outcomes["api"]["depends_on"] = ["implement"]
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            self.load()
+
+    def test_reviewer_and_worker_receive_scoped_snapshot_and_rework(self):
+        self.manifest["slots"]["check"] = dict(role="reviewer", workspace=str(self.project), write_scope="target")
+        self.manifest["reviewer"] = "check"
+        self.manifest["outcomes"]["implement"]["sections"] = ["Storage"]
+        self.blueprint.write_text("# Shared\nContract\n# Storage\nTTL\n# API\nHTTP")
+        job = self.load()
+        job.start()
+        job.bind("check", "t4")
+        job.mark_context("check", None, "Fresh")
+        self.verify(job, "design", "designer", str(self.blueprint))
+        self.blueprint.write_text("Changed on disk")
+        approval = self.verify(job, "implement.approve", "check", "implement")
+        self.assertIn("src and tests", job.assignments[approval]["brief"])
+        coding = self.verify(job, "implement", "coder", "first")
+        for ident in (approval, coding):
+            text = job.assignments[ident]["guides"][1]["text"]
+            self.assertIn("TTL", text)
+            self.assertNotIn("HTTP", text)
+        job.mark_context("check", "implement.review", "Same feature")
+        review = job.dispatch("implement.review", "check")["message_id"]
+        self.assertIn("first", job.assignments[review]["brief"])
+        job.resolve(review, "retry", "Fix TTL", None, True, False)
+        job.reopen("implement", "Fix TTL")
+        self.assertIn("implement.approve", job.verified)
+        self.verify(job, "implement", "coder", "second")
+        self.verify(job, "implement.review", "check", "second")
+        job.mark_context("check", "implement.integrate", "Approved revision")
+        integration = self.verify(job, "implement.integrate", "check", "merged")
+        self.assertIn("second", job.assignments[integration]["brief"])
+
+    def test_retry_and_first_open_require_live_job_but_report_recovery_remains_available(self):
+        job = self.load()
+        self.runtime.send.side_effect = subprocess.TimeoutExpired("hc send", 10)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            job.dispatch("design", "designer")
+        ident = next(iter(job.assignments))
+        self.runtime.watchdog_status.return_value = {"ready": False}
+        with self.assertRaisesRegex(ValueError, "watchdog"):
+            job.recover_delivery(ident, "retry", "Absent")
+        job.decide("blocked", "Need user")
+        self.runtime.watchdog_status.return_value = {"ready": True}
+        with self.assertRaisesRegex(ValueError, "terminal job decision"):
+            job.recover_delivery(ident, "retry", "Absent")
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+            with self.assertRaisesRegex(ValueError, "terminal job decision"):
+                job.start(ident)
+        self.assertEqual(self.runtime.send.call_count, 1)
+        execute(job, SimpleNamespace(command="watchdog", action="clear-block"))
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+            job.start(ident)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                job.report(ident, "Checkpoint")
+        job.decide("blocked", "Need user")
+        self.runtime.send.side_effect = None
+        job.recover_delivery(ident + ".report", "retry", "Report absent")
+        self.assertEqual(self.runtime.send.call_count, 3)
+
+    def test_context_switch_and_dependency_delta(self):
+        self.manifest["outcomes"]["other"] = dict(self.manifest["outcomes"]["implement"])
+        job = self.load()
+        self.verify(job, "design", "designer", str(self.blueprint))
+        for item in ("implement", "other"):
+            result = job.record_local(item + ".approve", item, "Brief accepted", "reviewer")
+            self.assertEqual(result["unlocked"], [item])
+        self.verify(job, "implement", "coder", "abc")
+        status = job.compact(job.status())
+        self.assertEqual(status["check_context"], {"other": "coder"})
+        self.assertNotIn("verified", status)
+        job.mark_context("coder", "other", "Ready for other item")
+        self.assertEqual(job.status()["ready"], {"other": ["coder"]})
+
+    def test_ownership_cannot_change_during_implementation(self):
+        job = self.load()
+        self.verify(job, "design", "designer", str(self.blueprint))
+        job.record_local("implement.approve", "implement", "Brief accepted", "reviewer")
+        job.dispatch("implement", "coder")
+        self.manifest["slots"]["second"] = dict(self.manifest["slots"]["coder"])
+        self.manifest["outcomes"]["implement"]["worker"] = "second"
+        with self.assertRaisesRegex(ValueError, "scope of active assignment"):
+            self.load().lint()
+
+    def test_invalid_scaffolds_do_not_write_plan(self):
+        before = self.plan.read_bytes()
+        for change in ({"worker": "lead"}, {"design": "missing"}, {"sections": "Storage"},
+                       {"depends_on": ["unknown"]}):
+            with self.subTest(change=change):
+                original = self.manifest["outcomes"]["implement"]
+                self.manifest["outcomes"]["implement"] = dict(original, **change)
+                with self.assertRaises(ValueError):
+                    self.load().scaffold()
+                self.manifest["outcomes"]["implement"] = original
+        self.assertEqual(self.plan.read_bytes(), before)
+
+    def test_design_change_can_preserve_unaffected_approval(self):
+        self.manifest["outcomes"]["api"] = dict(self.manifest["outcomes"]["implement"])
+        job = self.load()
+        self.verify(job, "design", "designer", str(self.blueprint))
+        for name in ("implement", "api"):
+            job.record_local(name + ".approve", name, "Brief accepted", "reviewer")
+        original = job.verified["api.approve"]
+        job.reopen("implement.approve", "Designer and reviewer agreed only storage needs revision")
+        self.manifest["items"]["storage-design"] = dict(self.manifest["items"]["design"])
+        self.manifest["outcomes"]["implement"]["design"] = "storage-design"
+        job = self.load()
+        job.scaffold()
+        job.lint()
+        self.assertEqual(job.verified["api.approve"], original)
+        self.assertEqual(job.status()["ready"], {"api": ["coder"]})
+        self.assertNotIn("implement.approve", job.status()["local"])
+        job.mark_context("designer", "storage-design", "Designer revising storage")
+        self.verify(job, "storage-design", "designer", str(self.blueprint))
+        self.assertEqual(job.status()["local"], ["implement.approve"])

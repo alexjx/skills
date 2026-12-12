@@ -375,6 +375,16 @@ class HC:
         if core_id(self.call(["server", "status", "--json"])) != self.cfg.core_id:
             raise RuntimeError("hc core identity changed or is unavailable")
 
+    def release_orchestrator(self):
+        # Standalone watchdogs can monitor a pre-existing shared label.
+        if self.cfg.label != f"watchdog-job={self.cfg.run_id}":
+            return
+        self.verify_core()
+        owner = self.cfg.orchestrator
+        members = self.list_terminals(labels={"watchdog-job": self.cfg.run_id})
+        if any(entry["address"] == owner and entry["state"] == "live" for entry in members):
+            self.call(["label", "--json", owner, "watchdog-job="])
+
     def observed_role(self, ident, labels):
         if ident == self.cfg.orchestrator:
             return "orchestrator"
@@ -571,6 +581,8 @@ class Engine:
                 "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
                 "and record the decision. See Wait for messages in the herdr-orchestrator skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
+        previous = self.state.copy()
+        previous_cooldown = self.cooldown_until
         self.state.update(pending=True, reminders=number, idle_attempts=self.state["idle_attempts"] + 1,
                           last_sent_wall=time.time(), outcome="monitoring")
         self.save()
@@ -579,7 +591,9 @@ class Engine:
         try:
             outcome = self.send_reminder(send, "WATCHDOG_RECONCILE", "Reconcile idle job", number, body)
         except DeliveryNotAttempted:
-            self.state["pending"] = False
+            # Require a new idle interval, but only charge possible deliveries.
+            self.state = previous
+            self.cooldown_until = previous_cooldown
             self.save()
             raise
         self.state["pending"] = False
@@ -679,7 +693,7 @@ def run(cfg):
              f"handoff {cfg.orchestrator_working_seconds:g}s")
         while not stop.is_set():
             if outcome := engine.finish_if_decided():
-                return 0 if outcome == "complete" else 2
+                break
             if time.monotonic() - started >= cfg.max_runtime_seconds:
                 engine.state["outcome"] = "expired"
                 engine.save()
@@ -692,10 +706,8 @@ def run(cfg):
                     last_snapshot = snapshot
                 statuses = {ident: agent.status for ident, agent in snapshot.items()}
                 outcome = engine.step(statuses, time.monotonic(), client.send)
-                if outcome == "complete":
-                    return 0
-                if outcome in {"blocked", "orchestrator_finished"}:
-                    return 2
+                if outcome in {"complete", "blocked", "orchestrator_finished"}:
+                    break
             except DeliveryNotAttempted as exc:
                 emit("Rejected", str(exc))
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -703,10 +715,15 @@ def run(cfg):
                 engine.working_gate.reset()
                 emit("Error", str(exc))
             stop.wait(cfg.poll_seconds)
-        engine.state["outcome"] = "stopped"
-        engine.save()
-        emit("Stopped", "Job remains incomplete")
-        return 130
+        else:
+            engine.state["outcome"] = "stopped"
+            engine.save()
+            emit("Stopped", "Job remains incomplete")
+            return 130
+        if outcome == "complete":
+            client.release_orchestrator()
+            return 0
+        return 2
 
 
 def main():

@@ -8,12 +8,9 @@ Inspect the ready prompt with `hc read --lines 0 <terminal>`. Record it with `jo
 
 ## Prepare and dispatch
 
-Preserve the original user instructions and clarifications in the plan or an accessible linked source. Map each current requirement to an outcome and acceptance check. Record which instructions a later decision supersedes.
-
-1. Give the designer the requirements, target baseline, and blueprint acceptance criteria. Verify the result against the [designer's deliverables](roles/designer.md#prepare-the-blueprint). Resolve a separate designer's assignment as verified with the blueprint's absolute path in `--artifact`. If you are the designated designer, author the blueprint yourself and use `job record-blueprint <item> --artifact <path> --evidence '<checks>'`.
-2. Give each coding worker one implementation outcome. Use `context` for exact requirements and blueprint sections, starting revisions, and rework decisions. Use `inputs` for additional artifacts and `skills` for task-specific reading. Put the required changes and wiring in `action`, and expected results and evidence in `done_when`.
-3. The reviewer [approves the implementation brief](roles/reviewer.md#before-implementation-dispatch) before dispatch. If you are the reviewer, record approval in the plan. A separate reviewer uses the [manifest dependencies](job-schema.md#separate-reviewer).
-4. Use `job dispatch <item> --to <slot>`. The assigned terminal opens the brief and its required reading with the supplied `job start` command. Coding assignments receive the verified blueprint contents with the role guide.
+1. Give the designer the requirements, baseline and [blueprint criteria](roles/designer.md#prepare-the-blueprint). Verify the blueprint. For local design use `job record-blueprint <design> --artifact <absolute-path> --evidence '<checks>'`. For delegated design use `job resolve`.
+2. Use [generated stage IDs](job-schema.md#stages). Dispatch each ready stage with `job dispatch <stage> --to <slot>`. When switching stages inspect the prompt and use `job context <slot> --item <stage> --evidence '<observation>'`. The recipient opens the saved assignment with the supplied command.
+3. The reviewer [checks the brief](roles/reviewer.md#before-implementation-dispatch) before implementation. For local review inspect `job item <stage>`, perform the work, then use `job record-review <stage> --artifact '<brief ID or revision>' --evidence '<checks>'` for each accepted reviewer stage. For a separate reviewer verify the reported result with `job resolve`. Return incomplete briefs for revision before approval.
 
 ## Resolve handoffs
 
@@ -26,13 +23,13 @@ Preserve the original user instructions and clarifications in the plan or an acc
 
 Read the worker's `BLOCKED` report and checkpoint. If the approved blueprint already answers the question, record the exact reference and resolve the assignment as `retry`. If the designer needs to decide, resolve the coding assignment as `blocked` and preserve its session and worktree. Reconcile any other active dependents before reopening the design item.
 
-Have the same designer revise the blueprint and [verify it again](#prepare-and-dispatch). Reopen any blocked coding items that can resume. Have the reviewer approve any affected brief before redispatch. Include the changed blueprint sections and checkpoint in the assignment context and resume the original worker.
+The designer identifies affected contracts, components and checks. Share the decision with affected workers and the reviewer, who determines which briefs and candidates need reassessment. Record agreement and checkpoints in the plan. For a change limited to some outcomes, add a new design item, reopen only their approval stages before changing the design references, then run `job scaffold`. For a shared revision affecting all outcomes, reopen the original design after reconciling active dependents. This clears all linked dependent verifications. Have the same designer revise it and [verify it again](#prepare-and-dispatch). Reopen blocked items when ready. Reconfirm unaffected evidence with its owner and reapprove affected briefs before redispatch. Include the changed blueprint sections and checkpoint in the assignment context and resume the original worker.
 
 ## Review and integrate
 
 1. Verify the exact worker candidate and test evidence as review inputs. The reviewer [reviews that revision](roles/reviewer.md#review-the-result) and records the verdict.
-2. For requested changes, resolve any active review or integration assignment as `retry`, then reopen the verified coding item and mark affected unlinked checklist rows pending. Send the prior candidate, actionable findings, and checks to the original coding worker in the same session and worktree. Review the revised candidate.
-3. The same reviewer [integrates and verifies](roles/reviewer.md#integrate-the-approved-candidate) the approved revision. If integration requires a candidate change, repeat the rework and review steps.
+2. For requested changes, resolve any active review or integration assignment as `retry`, then reopen the verified coding item and mark affected unlinked checklist rows pending. Put the prior candidate, actionable findings, and checks in the implementation context and send them to the original coding worker in the same session and worktree. Review the revised candidate.
+3. The same reviewer [integrates and verifies](roles/reviewer.md#integrate-the-approved-candidate) the approved revision. Run only essential integration checks after focused unit tests. Record source and integrated revisions, results and any deferred exhaustive feature checks with their owner and next verification phase. If integration requires a candidate change, repeat rework and review.
 
 ## Close a worker
 

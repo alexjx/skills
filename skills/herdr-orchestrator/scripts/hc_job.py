@@ -15,9 +15,9 @@ import sys
 import time
 import uuid
 
-from hc_job_spec import BLUEPRINT_VERSION, STAFFING_VERSION, JobSpec, absolute_path, nonempty, token
+from hc_job_spec import BLUEPRINT_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
 from hc_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
-                         render_report, render_start_request)
+                         render_report, render_start_request, scoped_blueprint)
 from hc_runtime import Runtime, discover_core
 from hc_watchdog import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID,
                          atomic_json, atomic_text, checklist_entries, instance_lock, read_decision, write_decision)
@@ -84,13 +84,13 @@ def init(args, job_file):
     if not args.watchdog_config:
         atomic_json(config_path, raw_config)
     atomic_json(job_file, {
-        "version": STAFFING_VERSION,
+        "version": OUTCOME_VERSION,
         "job_id": ident, "project": str(project), "plan": str(plan), "watchdog_config": str(config_path),
         "orchestrator": orchestrator, "slots": {orchestrator: {"role": "orchestrator", "workspace": str(workspace)}},
-        "items": {},
+        "items": {}, "outcomes": {},
     })
     atomic_json(state_path(job_file), {
-        "version": STAFFING_VERSION,
+        "version": OUTCOME_VERSION,
         "job_id": ident, "terminals": {orchestrator: args.terminal}, "contexts": {},
         "assignments": {}, "verified": {}, "blocked": {},
     })
@@ -137,7 +137,7 @@ class Job:
             guides = self.orchestrator_guides()
             self.state["orchestrator_guides"] = guides_revision(guides)
             self.save()
-            return {"guides": guides}
+            return {"guides": guides[1:]}
 
         record = self.assignments[assignment_id]
         if "brief" not in record:
@@ -149,6 +149,7 @@ class Job:
         self.lint()
         self.verify_workspace(record["worker"], recipient.terminal)
         if not record["started"]:
+            self.require_running()
             record["started"] = True
             if record["delivery"] == "uncertain":
                 record.update(delivery="observed", delivery_evidence="Assigned worker opened the assignment")
@@ -272,8 +273,7 @@ class Job:
         slot = self.spec.slots[worker]
         if item.role != slot.role:
             return "role mismatch"
-        owner = {"designer": self.spec.designer, "reviewer": self.spec.reviewer,
-                 "integrator": self.spec.reviewer}.get(item.role)
+        owner = self.spec.owner(item_id)
         if owner is not None and worker != owner:
             return f"assigned to the designated {item.role} {owner}"
         if item_id in self.verified or item_id in self.blocked:
@@ -307,15 +307,38 @@ class Job:
                 return f"active writer {record['worker']} overlaps the workspace"
         return None
 
+    def require_running(self):
+        if read_decision(self.spec.config):
+            raise ValueError("The watchdog has a terminal job decision")
+        if not self.runtime.watchdog_status()["ready"]:
+            raise ValueError("Start and verify the job watchdog before dispatch")
+
+    def outcome_for(self, item_id):
+        for name, outcome in self.spec.outcomes.items():
+            if item_id in (name, outcome.stages["brief_approval"], outcome.stages["review"]):
+                return name, outcome
+        return None, None
+
+    def brief(self, name):
+        item = self.spec.items[name]
+        worker = self.spec.outcomes[name].worker
+        return {"worker": worker, "scope": self.spec.slots[worker].write_scope,
+                "context": item.context, "action": item.action, "done_when": item.done_when,
+                "inputs": list(map(str, item.inputs)), "skills": list(map(str, item.skills)),
+                "sections": self.spec.outcomes[name].sections}
+
+    def blueprints(self, item_id):
+        _, outcome = self.outcome_for(item_id)
+        sections = outcome.sections if outcome else ()
+        return [scoped_blueprint(self.assignments[self.verified[dep]["assignment"]]["blueprint"], sections)
+                for dep in self.spec.designer_dependencies(self.spec.items[item_id])]
+
     def dispatch(self, item_id, worker):
         self.require_orchestrator_guides()
         self.lint()
         if reason := self.eligibility(item_id, worker):
             raise ValueError(f"Cannot dispatch {item_id} to {worker}: {reason}")
-        if read_decision(self.spec.config):
-            raise ValueError("The watchdog has a terminal job decision")
-        if not self.runtime.watchdog_status()["ready"]:
-            raise ValueError("Start and verify the job watchdog before dispatch")
+        self.require_running()
         self.require_quiet(worker)
         item, slot = self.spec.items[item_id], self.spec.slots[worker]
         previous = next((record for record in reversed(self.assignments.values()) if record["item"] == item_id), None)
@@ -326,15 +349,19 @@ class Job:
             if artifact := self.verified[dep].get("artifact"):
                 dependencies[dep] = f"{artifact}\n{proof}"
         context = item.context
+        name, outcome = self.outcome_for(item_id)
+        if outcome and item.role == "reviewer":
+            context += "\nImplementation brief: " + json.dumps(self.brief(name), ensure_ascii=False)
         if item.inputs:
             context += "\nInputs:\n" + "\n".join(map(str, item.inputs))
         if previous:
             context += "\nPrevious decision: " + previous["resolution"]["evidence"]
+            if reason := self.state.get("reopened", {}).get(item_id):
+                context += "\nReopened: " + reason
         action = item.action
         if item.writes:
             action += "\nWrite scope: " + slot.write_scope
-        blueprints = [self.assignments[self.verified[dep]["assignment"]]["blueprint"]
-                      for dep in self.spec.designer_dependencies(item)]
+        blueprints = self.blueprints(item_id)
         blueprint_paths = {Path(blueprint["path"]) for blueprint in blueprints}
         guides = load_guides(item.role, [path for path in item.skills if path not in blueprint_paths])
         guides[1:1] = blueprints
@@ -410,6 +437,9 @@ class Job:
         if assignment:
             if record.get("report"):
                 raise ValueError(f"Worker already reported for {ident}")
+            self.require_orchestrator_guides()
+            self.lint()
+            self.require_running()
             self.require_quiet(record["worker"])
         return self.deliver(record, quiet=assignment)
 
@@ -441,7 +471,16 @@ class Job:
         elif decision == "blocked":
             self.blocked[item_id] = resolution["evidence"]
         self.save()
-        return {"item": item_id, **resolution}
+        return self.resolution_result(item_id, resolution)
+
+    def resolution_result(self, item_id, resolution):
+        result = {"item": item_id, **resolution}
+        if resolution["decision"] == "verified" and self.spec.outcomes:
+            # Dependency readiness only. Dispatch checks live worker availability.
+            result["unlocked"] = [ident for ident, item in self.spec.items.items()
+                                  if item_id in item.depends_on and ident not in self.blocked
+                                  and all(dep in self.verified for dep in item.depends_on)]
+        return result
 
     def read_blueprint(self, artifact):
         path = absolute_path(artifact, "verified designer blueprint")
@@ -450,31 +489,43 @@ class Job:
         return read_guide(path)
 
     def record_blueprint(self, item_id, artifact, evidence):
+        return self.record_local(item_id, artifact, evidence, "designer")
+
+    def record_local(self, item_id, artifact, evidence, role):
         self.require_orchestrator_guides()
         item = self.spec.items[item_id]
-        if self.spec.designer != self.spec.orchestrator or item.role != "designer":
-            raise ValueError("Only the orchestrator designated as designer can record a local blueprint")
+        if item.role != role or not self.spec.local(item):
+            raise ValueError(f"Only the orchestrator designated as {role} can record this local stage")
         self.lint()
         if read_decision(self.spec.config):
             raise ValueError("The watchdog has a terminal job decision")
         if item_id in self.verified or item_id in self.blocked or any(
                 record["item"] == item_id for record in self.active()):
-            raise ValueError(f"Reconcile or reopen {item_id} before recording its blueprint")
-        if missing := [dep for dep in item.depends_on if dep not in self.verified]:
-            raise ValueError("Unverified dependencies: " + ", ".join(missing))
-        if missing := [str(path) for path in item.inputs if not path.exists()]:
-            raise ValueError("Missing inputs: " + ", ".join(missing))
-        blueprint = self.read_blueprint(artifact)
-        resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
-                      "artifact": blueprint["path"], "progress": True}
+            raise ValueError(f"Reconcile or reopen {item_id} before recording this stage")
+        if reason := self.local_wait(item):
+            raise ValueError(reason)
+        artifact = nonempty(artifact, "verified artifact or exact revision")
         ident = f"{item_id}-{uuid.uuid4().hex[:8]}"
-        self.assignments[ident] = {"item": item_id, "worker": self.spec.orchestrator,
-                                   "text": f"Blueprint recorded by designated designer {self.spec.orchestrator}",
-                                   "item_fingerprint": fingerprint(item), "resolution": resolution,
-                                   "blueprint": blueprint}
+        record = {"item": item_id, "worker": self.spec.orchestrator,
+                  "text": f"Local {role} stage {item_id}", "item_fingerprint": fingerprint(item)}
+        if role == "designer":
+            record["blueprint"] = self.read_blueprint(artifact)
+            artifact = record["blueprint"]["path"]
+        resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
+                      "artifact": artifact, "progress": True}
+        self.assignments[ident] = {**record, "resolution": resolution}
         self.verified[item_id] = {**resolution, "assignment": ident}
         self.save()
-        return {"item": item_id, **resolution}
+        return self.resolution_result(item_id, resolution)
+
+    def local_wait(self, item):
+        if missing := [dep for dep in item.depends_on if dep not in self.verified]:
+            return "Unverified dependencies: " + ", ".join(missing)
+        if missing := [str(path) for path in item.inputs if not path.exists()]:
+            return "Missing inputs: " + ", ".join(missing)
+        if item.role == "reviewer" and item.writes and any(r["writes"] for r in self.active()):
+            return "Reconcile active writers before local integration"
+        return None
 
     def reopen(self, item_id, evidence):
         self.spec.items[item_id]
@@ -502,7 +553,10 @@ class Job:
             self.spec.slots[worker]
         for record in self.active():
             message = parse_message(record["text"])
-            if (record["item_fingerprint"] != fingerprint(self.spec.items[record["item"]])
+            item = self.spec.items[record["item"]]
+            expected_worker = self.spec.owner(record["item"])
+            if ((expected_worker and expected_worker != record["worker"])
+                    or record["item_fingerprint"] != fingerprint(item)
                     or record["slot_fingerprint"] != fingerprint(self.spec.slots[record["worker"]])
                     or message.recipient != self.endpoint(record["worker"])
                     or message.sender != self.endpoint(self.spec.orchestrator)):
@@ -513,11 +567,27 @@ class Job:
         return {"checklist": {"checked": sum(checked for _, _, checked in tasks), "total": len(tasks)},
                 "items": len(self.spec.items)}
 
-    def plan_checklist(self):
+    def scaffold(self):
+        self.require_orchestrator_guides()
+        if not self.spec.outcomes:
+            raise ValueError("Declare at least one outcome before scaffolding")
+        lines, _, links = self.plan_checklist(allow_empty=True)
+        missing = [ident for ident in self.spec.items if ident not in links]
+        if missing:
+            text = "".join(lines)
+            newline = "\r\n" if "\r\n" in text else "\n"
+            rows = [f"- [ ] {ident} <!-- hc:item {ident} -->" for ident in missing]
+            updated = text + newline + newline.join(rows) + newline
+            if len(list(checklist_entries(updated))) != len(list(checklist_entries(text))) + len(rows):
+                raise ValueError("Close any Markdown fence before adding checklist entries")
+            atomic_text(self.spec.plan, updated, mode=stat.S_IMODE(self.spec.plan.stat().st_mode))
+        return {"added": missing}
+
+    def plan_checklist(self, *, allow_empty=False):
         text = self.spec.plan.read_bytes().decode("utf-8")
         lines = text.splitlines(keepends=True)
         tasks = list(checklist_entries(text))
-        if not tasks:
+        if not tasks and not allow_empty:
             raise ValueError("Add a Markdown checklist to the job plan")
         links = {}
         for index, column, checked in tasks:
@@ -544,12 +614,15 @@ class Job:
     def status(self):
         summary = self.lint()
         observations = self.runtime.members()
-        ready, waiting = {}, {}
+        ready, waiting, local = {}, {}, []
         for ident, item in self.spec.items.items():
             if ident in self.verified or ident in self.blocked:
                 continue
-            if item.role == "designer" and self.spec.designer == self.spec.orchestrator:
-                waiting[ident] = {"staffing": "Record the blueprint from the orchestrator terminal"}
+            if self.spec.local(item):
+                if reason := self.local_wait(item):
+                    waiting[ident] = {"local": reason}
+                else:
+                    local.append(ident)
                 continue
             candidates = [worker for worker, slot in self.spec.slots.items() if slot.role == item.role]
             for worker in candidates:
@@ -568,7 +641,7 @@ class Job:
             if resolution := record.get("resolution"):
                 ident = record["item"]
                 stalled[ident] = 0 if resolution["progress"] else stalled.get(ident, 0) + 1
-        return {**summary, "ready": ready, "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
+        return {**summary, "ready": ready, "local": local, "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
                 "workers": {name: {"terminal": terminal, "context": self.contexts.get(name),
                                    "status": observations[terminal].status if terminal in observations else "untracked"}
                             for name, terminal in self.terminals.items()},
@@ -580,10 +653,60 @@ class Job:
                 "stalled": {ident: count for ident, count in stalled.items() if count >= 2 and ident not in self.verified},
                 "watchdog": self.runtime.watchdog_status(), "decision": read_decision(self.spec.config)}
 
+    def compact(self, status):
+        active = {row["item"]: row for row in status["active"].values()}
+        stages = {}
+        for name, outcome in self.spec.outcomes.items():
+            for stage, ident in outcome.stages.items():
+                if ident in self.verified:
+                    continue
+                if ident in self.blocked:
+                    state = "blocked"
+                elif ident in active:
+                    state = "reported" if active[ident]["report"] in {"sent", "observed"} else "active"
+                elif ident in status["ready"] or ident in status["local"]:
+                    state = "ready"
+                else:
+                    state = "pending"
+                stages[name] = [stage, state]
+                break
+        total = len(self.spec.outcomes)
+        progress = f"{total - len(stages)}/{total}" if total else f"{len(self.verified)}/{len(self.spec.items)}"
+        busy = {row["worker"] for row in active.values()}
+        switches = {}
+        for ident, reasons in status["waiting"].items():
+            if ident in active or ident in status["ready"]:
+                continue
+            for worker, reason in reasons.items():
+                if (reason == "worker context needs verification" and worker not in busy
+                        and status["workers"][worker]["status"] in QUIET_STATES):
+                    switches[ident] = worker
+                    break
+        return {"progress": progress, **({"outcomes": stages} if stages else {}),
+                **({"check_context": switches} if switches else {}),
+                "ready": status["ready"], "local": status["local"], "active": status["active"],
+                "blocked": list(self.blocked), "stalled": status["stalled"],
+                "watchdog": status["watchdog"]["ready"], "decision": status["decision"]}
+
+    def item_detail(self, ident):
+        item = self.spec.items[ident]
+        self.lint()
+        name, outcome = self.outcome_for(ident)
+        result = {"item": ident, "action": item.action, "context": item.context, "done_when": item.done_when,
+                  "dependencies": {dep: self.verified.get(dep) for dep in item.depends_on},
+                  "verified": self.verified.get(ident), "blocked": self.blocked.get(ident)}
+        if outcome:
+            result.update(brief=self.brief(name), stages=outcome.stages)
+            if outcome.design in self.verified:
+                result["blueprints"] = self.blueprints(ident)
+        return result
+
     def decide(self, outcome, evidence):
         if outcome == "complete":
             self.require_orchestrator_guides()
             self.lint()
+            if self.spec.version >= OUTCOME_VERSION and not self.spec.outcomes:
+                raise ValueError("Verify at least one implementation outcome")
             if (not self.spec.items or self.active() or self.blocked
                     or self.spec.items.keys() - self.verified.keys()):
                 raise ValueError("Verify all job items and resolve active assignments before completion")
@@ -604,7 +727,10 @@ def parser():
     setup.add_argument("--terminal", required=True)
     setup.add_argument("--watchdog-config", type=Path, help="Adopt an existing watchdog config")
     commands.add_parser("lint", help="Validate the manifest, checklist, and active routes")
-    commands.add_parser("status", help="List ready work, slots, active handoffs, and watchdog state")
+    status = commands.add_parser("status", help="Show progress, eligible stages and handoffs")
+    status.add_argument("--full", action="store_true", help="Include history, workers and eligibility reasons")
+    commands.add_parser("item", help="Inspect a stage, its brief and verified inputs").add_argument("item")
+    commands.add_parser("scaffold", help="Append missing stage checklist links to the plan")
     commands.add_parser("sync-checklist", help="Update checklist rows linked to manifest items")
 
     watchdog = commands.add_parser("watchdog", help="Manage the job watchdog")
@@ -646,10 +772,11 @@ def parser():
     resolve.add_argument("--artifact")
     resolve.add_argument("--recovered", action="store_true", help="Use a verified checkpoint instead of a delivered report")
     resolve.add_argument("--progress", action="store_true", help="Record verified progress on an unresolved item")
-    blueprint = commands.add_parser("record-blueprint", help="Verify a blueprint authored by the orchestrator as designer")
-    blueprint.add_argument("item")
-    blueprint.add_argument("--artifact", required=True)
-    blueprint.add_argument("--evidence", required=True)
+    for action in ("record-blueprint", "record-review"):
+        local = commands.add_parser(action, help="Record a verified stage owned by the orchestrator")
+        local.add_argument("item")
+        local.add_argument("--artifact", required=True)
+        local.add_argument("--evidence", required=True)
     reopen = commands.add_parser("reopen", help="Reopen an item and invalidate dependent evidence")
     reopen.add_argument("item")
     reopen.add_argument("--evidence", required=True)
@@ -663,7 +790,13 @@ def execute(job, args):
         case "lint":
             return job.lint()
         case "status":
-            return job.status()
+            status = job.status()
+            compact = job.compact(status)
+            return {**compact, **status} if args.full else compact
+        case "item":
+            return job.item_detail(args.item)
+        case "scaffold":
+            return job.scaffold()
         case "sync-checklist":
             return job.sync_checklist()
         case "watchdog":
@@ -705,6 +838,8 @@ def execute(job, args):
             return job.recover_delivery(args.message_id, args.disposition, args.evidence)
         case "resolve":
             return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress)
+        case "record-review":
+            return job.record_local(args.item, args.artifact, args.evidence, "reviewer")
         case "record-blueprint":
             return job.record_blueprint(args.item, args.artifact, args.evidence)
         case "reopen":
@@ -719,7 +854,7 @@ def main():
     try:
         with instance_lock(state_path(path), owner="job command"):
             result = init(args, path) if args.command == "init" else execute(Job(path), args)
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"hc job: {exc}", file=sys.stderr)

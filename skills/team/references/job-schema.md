@@ -5,7 +5,7 @@
 Use this skill's script with an absolute manifest path. Examples abbreviate this command to `job`.
 
 ```sh
-uv run --no-project /abs/skills/herdr-orchestrator/scripts/hc_job.py --job-file /project/.agents/tasks/job-42/job.json
+uv run --no-project /abs/skills/team/scripts/hc_job.py --job-file /project/.agents/tasks/job-42/job.json
 ```
 
 Create the Markdown plan in the project. Keep job files outside worker write scopes. Initialize from the designated orchestrator terminal.
@@ -79,5 +79,7 @@ Use `depends_on` on outcomes for other outcomes that must be integrated first. G
 Give each worker one independently verifiable change. Include the owning component, inputs, dependencies, implementation direction, wiring, focused tests, tightly coupled documentation and expected evidence. Split at ownership or dependency boundaries where handoffs justify the overhead.
 
 ## Existing jobs
+
+If a saved opening or reply command points to the previous skill directory, use this skill’s `scripts/hc_job.py` with the same manifest path, IDs and arguments.
 
 Resume versions 1–3 under their saved item definitions, checklist links and reply formats. Keep manual review and integration rows for combined roles. For pre-ledger jobs reconcile outstanding messages first, retain the original plan and records, and use `init --watchdog-config` to adopt the existing watchdog. Carry verified artifacts forward as inputs.

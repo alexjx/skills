@@ -579,7 +579,7 @@ class Engine:
                 f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
                 "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
-                "and record the decision. See Wait for messages in the herdr-orchestrator skill.")
+                "and record the decision. See Wait for messages in the team skill.")
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         previous = self.state.copy()
         previous_cooldown = self.cooldown_until

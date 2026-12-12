@@ -74,6 +74,7 @@ agent state under `.agents/` or `.claude/` is not rediscovered as source content
 - **commit** - Create atomic commits with conventional commit formatting
 - **execute-plan** - Execute a written implementation plan with dependency analysis and verification
 - **handover** - Consolidate multi-step context into an executable handover document for coding agents, external tool agents, or human operators
+- **team** - Coordinate design, implementation, review, and integration across Herdr terminals with `/team`.
 
 ### Agents
 

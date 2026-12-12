@@ -1,16 +1,16 @@
 ---
-name: herdr-orchestrator
-description: Coordinate explicitly requested Herdr jobs through design, implementation, review, integration, and closure.
+name: team
+description: Coordinate a software engineering team through design, implementation, review, integration, and verification using Herdr.
 disable-model-invocation: true
 ---
 
-# Herdr orchestrator
+# Team
 
 For a saved assignment use its opening and reply commands and the [assigned role](#roles). Legacy planners follow [Plan the job](#plan-the-job).
 
 ## Set up or resume a job
 
-Start only on explicit request for Herdr. Delegate at least one substantial implementation outcome. Handle small standalone tasks in the current session.
+Start a Herdr job only when the user invokes `/team` or explicitly requests Herdr. Invoking `/team` authorizes Herdr use for that job. Delegate at least one substantial implementation outcome. Handle small standalone tasks in the current session.
 
 Before initialization ask the user to designate all four roles. The orchestrator may also design, review, or both. Wait for open roles to be filled. On resume keep recorded designations and ask about ownership changes.
 

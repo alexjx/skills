@@ -8,7 +8,7 @@ Inspect the ready prompt with `hc read --lines 0 <terminal>`. Record it with `jo
 
 ## Prepare and dispatch
 
-1. Give the designer the requirements, baseline and [blueprint criteria](roles/designer.md#prepare-the-blueprint). Verify the blueprint. For local design use `job record-blueprint <design> --artifact <absolute-path> --evidence '<checks>'`. For delegated design use `job resolve`.
+1. Give the designer the requirements, baseline and [blueprint criteria](roles/designer.md#prepare-the-blueprint). Inspect the [blueprint](roles/designer.md#prepare-the-blueprint) against the baseline and each outcome brief. Record the paths, contracts and cases checked. Return unresolved decisions or unsupported assumptions to the designer before verification. For local design use `job record-blueprint <design> --artifact <absolute-path> --evidence '<checks>'`. For delegated design use `job resolve`.
 2. Use [generated stage IDs](job-schema.md#stages). Dispatch each ready stage with `job dispatch <stage> --to <slot>`. When switching stages inspect the prompt and use `job context <slot> --item <stage> --evidence '<observation>'`. The recipient opens the saved assignment with the supplied command.
 3. The reviewer [checks the brief](roles/reviewer.md#before-implementation-dispatch) before implementation. For local review inspect `job item <stage>`, perform the work, then use `job record-review <stage> --artifact '<brief ID or revision>' --evidence '<checks>'` for each accepted reviewer stage. For a separate reviewer verify the reported result with `job resolve`. Return incomplete briefs for revision before approval.
 

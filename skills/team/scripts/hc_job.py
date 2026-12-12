@@ -17,7 +17,7 @@ import uuid
 
 from hc_job_spec import BLUEPRINT_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
 from hc_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
-                         render_report, render_start_request, scoped_blueprint)
+                         render_report, render_start_request, scoped_blueprint, validate_blueprint)
 from hc_runtime import Runtime, discover_core
 from hc_watchdog import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID,
                          atomic_json, atomic_text, checklist_entries, instance_lock, read_decision, write_decision)
@@ -327,6 +327,10 @@ class Job:
                 "inputs": list(map(str, item.inputs)), "skills": list(map(str, item.skills)),
                 "sections": self.spec.outcomes[name].sections}
 
+    def design_briefs(self, item_id):
+        return {name: self.brief(name) for name, outcome in self.spec.outcomes.items()
+                if outcome.design == item_id}
+
     def blueprints(self, item_id):
         _, outcome = self.outcome_for(item_id)
         sections = outcome.sections if outcome else ()
@@ -350,6 +354,8 @@ class Job:
                 dependencies[dep] = f"{artifact}\n{proof}"
         context = item.context
         name, outcome = self.outcome_for(item_id)
+        if item.role == "designer" and (briefs := self.design_briefs(item_id)):
+            context += "\nOutcome briefs: " + json.dumps(briefs, ensure_ascii=False)
         if outcome and item.role == "reviewer":
             context += "\nImplementation brief: " + json.dumps(self.brief(name), ensure_ascii=False)
         if item.inputs:
@@ -459,7 +465,7 @@ class Job:
             self.lint()
             artifact = nonempty(artifact, "verified artifact or exact revision")
             if self.spec.version >= BLUEPRINT_VERSION and self.spec.items[item_id].role == "designer":
-                blueprint = self.read_blueprint(artifact)
+                blueprint = self.read_blueprint(item_id, artifact)
                 artifact = blueprint["path"]
         resolution = {"decision": decision, "evidence": nonempty(evidence, "resolution evidence"),
                       "artifact": artifact, "progress": progress or decision == "verified"}
@@ -482,11 +488,20 @@ class Job:
                                   and all(dep in self.verified for dep in item.depends_on)]
         return result
 
-    def read_blueprint(self, artifact):
+    def read_blueprint(self, item_id, artifact):
         path = absolute_path(artifact, "verified designer blueprint")
         if not path.is_relative_to(self.spec.project) or not path.is_file():
             raise ValueError("The verified designer blueprint must be a file inside the project")
-        return read_guide(path)
+        guide = read_guide(path)
+        if self.spec.version >= OUTCOME_VERSION:
+            targets = {name: outcome.sections for name, outcome in self.spec.outcomes.items()
+                       if outcome.design == item_id}
+            for name, sections in (targets or {item_id: ()}).items():
+                try:
+                    validate_blueprint(scoped_blueprint(guide, sections))
+                except ValueError as exc:
+                    raise ValueError(f"Blueprint for {name}: {exc}") from exc
+        return guide
 
     def record_blueprint(self, item_id, artifact, evidence):
         return self.record_local(item_id, artifact, evidence, "designer")
@@ -509,7 +524,7 @@ class Job:
         record = {"item": item_id, "worker": self.spec.orchestrator,
                   "text": f"Local {role} stage {item_id}", "item_fingerprint": fingerprint(item)}
         if role == "designer":
-            record["blueprint"] = self.read_blueprint(artifact)
+            record["blueprint"] = self.read_blueprint(item_id, artifact)
             artifact = record["blueprint"]["path"]
         resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
                       "artifact": artifact, "progress": True}
@@ -695,6 +710,8 @@ class Job:
         result = {"item": ident, "action": item.action, "context": item.context, "done_when": item.done_when,
                   "dependencies": {dep: self.verified.get(dep) for dep in item.depends_on},
                   "verified": self.verified.get(ident), "blocked": self.blocked.get(ident)}
+        if item.role == "designer" and (briefs := self.design_briefs(ident)):
+            result["briefs"] = briefs
         if outcome:
             result.update(brief=self.brief(name), stages=outcome.stages)
             if outcome.design in self.verified:

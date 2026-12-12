@@ -21,7 +21,7 @@ Follow the [job CLI](references/job-schema.md#job-cli) to initialize one manifes
 | Role | Owns |
 | --- | --- |
 | Orchestrator | Requirements, planning, coordination, acceptance and closure |
-| [Designer](references/roles/designer.md) | Architecture, blueprint, design changes and their impact |
+| [Designer](references/roles/designer.md) | Implementation-ready blueprint covering architecture, components, interfaces, implementation and verification. Owns design revisions |
 | [Coding worker](references/roles/worker.md) | Implementation, wiring, focused tests and fixes |
 | [Reviewer](references/roles/reviewer.md) | Brief approval, candidate review, integration and essential checks |
 

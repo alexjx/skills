@@ -345,7 +345,17 @@ def run_job_cli(*, combined=False):
         job("resolve", assignment, "verified", "--artifact", artifact, "--evidence", evidence)
 
     blueprint = (folder if combined else folder / "designer") / "blueprint.md"
-    blueprint.write_text("# Verified blueprint\n")
+    blueprint.write_text("""## Architecture
+Use the existing CLI entry point.
+## Components
+The parser owns option validation.
+## Interfaces
+Accept --limit as a positive integer.
+## Implementation
+Register --limit on the parser and pass it to the handler.
+## Verification
+Check that --limit 0 exits with status 2.
+""")
     if combined:
         assert job("status")["ready"] == {}
         job("record-blueprint", "design", "--artifact", str(blueprint), "--evidence", "Verified local blueprint")

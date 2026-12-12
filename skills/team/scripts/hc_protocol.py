@@ -155,16 +155,11 @@ def load_guides(role, skills=()):
     return [read_guide(path) for path in guide_paths(role, skills)]
 
 
-def scoped_blueprint(guide, sections):
-    """Select named Markdown subtrees from the verified snapshot in source order."""
-    if not sections:
-        return guide
-    wanted = set(sections) | {"Shared"}
-    found = set()
-    selected = []
-    depth = 7  # Keep the preamble until the first heading of any level.
+def blueprint_lines(text):
+    """Yield each line with its ATX heading level and name outside code fences."""
     fence = None
-    for line in guide["text"].splitlines(keepends=True):
+    for line in text.splitlines(keepends=True):
+        level, name = 0, None
         if fence:
             if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*\s*", line):
                 fence = None
@@ -173,6 +168,32 @@ def scoped_blueprint(guide, sections):
         elif heading := re.match(r" {0,3}(#{1,6})(?=\s|$)(.*)", line):
             level = len(heading[1])
             name = re.sub(r"\s+#+\s*$", "", heading[2]).strip()
+        yield line, level, name
+
+
+def validate_blueprint(guide):
+    missing = {"Architecture", "Components", "Interfaces", "Implementation", "Verification"}
+    parents = {}
+    for line, level, name in blueprint_lines(guide["text"]):
+        if level:
+            parents = {depth: title for depth, title in parents.items() if depth < level}
+            parents[level] = name
+        elif line.strip().casefold() not in {"", "n/a", "none", "tbd", "todo", "unchanged"}:
+            missing.difference_update(parents.values())
+    if missing:
+        raise ValueError("Missing or empty blueprint sections: " + ", ".join(sorted(missing)))
+
+
+def scoped_blueprint(guide, sections):
+    """Select named Markdown subtrees from the verified snapshot in source order."""
+    if not sections:
+        return guide
+    wanted = set(sections) | {"Shared"}
+    found = set()
+    selected = []
+    depth = 7  # Keep the preamble until the first heading of any level.
+    for line, level, name in blueprint_lines(guide["text"]):
+        if level:
             if level <= depth:
                 depth = 0
             if name in wanted:

@@ -42,7 +42,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
       "role": "designer", "writes": true,
       "context": "Inspect base 4bd7121 and the Cache requirements in the plan.",
       "action": "Design invalidation contracts, data flow, responsibilities and checks.",
-      "done_when": "Provide a blueprint with Shared and Storage sections."
+      "done_when": "Trace update and delete through commit and eviction. Supply the five required blueprint sections across Shared and Storage with success and rollback checks."
     }
   },
   "outcomes": {
@@ -60,6 +60,8 @@ Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate design
 
 Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required readings. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
+For version 4, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
+
 Use `depends_on` on outcomes for other outcomes that must be integrated first. Give independent outcomes the same `integration_group` ID for one integration after all reviews. Otherwise the reviewer integrates one outcome at a time. Keep generated stage IDs unique and within 64 characters.
 
 ## Stages
@@ -76,7 +78,9 @@ Use `depends_on` on outcomes for other outcomes that must be integrated first. G
 
 ## Work item sizing
 
-Give each worker one independently verifiable change. Include the owning component, inputs, dependencies, implementation direction, wiring, focused tests, tightly coupled documentation and expected evidence. Split at ownership or dependency boundaries where handoffs justify the overhead.
+Give each worker a substantial, independently verifiable outcome. Before splitting, name the behavior or invariant the worker owns, the boundary where it can be observed and the check that proves it. Keep implementation, wiring, focused tests and tightly coupled documentation together. If a fragment has no meaningful result until a sibling task lands, combine them or split at a contract that can be exercised independently.
+
+For example, assign cache invalidation on update and delete with its read-back tests together. Separate tasks for adding a helper, calling it and testing it would force three handoffs for one behavior. An existing contract is sufficient. Never add an API or unrelated work to make an assignment look substantial.
 
 ## Existing jobs
 

@@ -4,11 +4,19 @@ The user designates the designer. If you are the orchestrator and the user also 
 
 ## Prepare the blueprint
 
-1. Read the assigned requirements and decisions. Inspect the existing code at the target baseline. For a port, identify the pinned source and the behavior to preserve.
-2. Specify the architecture and break it down into components with clear responsibilities and dependencies. Describe how data moves and how workflows progress, including state transitions, failure paths, and recovery where relevant.
-3. Define entry points and interface contracts, including inputs, outputs, and observable behavior. Resolve the design choices the workers need to implement the change.
-4. Give each coding worker a coherent implementation scope. Identify owned components, required changes and wiring, dependencies, sequencing, and checks with expected results. Use [work item sizing](../job-schema.md#work-item-sizing) to keep each assignment independently verifiable.
-5. Save the completed blueprint inside the project. For scoped delivery, put common contracts under `## Shared` and give each worker section a unique heading. Identify which sections each outcome requires. Report its absolute path to the orchestrator or record it directly if you hold both roles. Surface any unresolved decision as a blocker.
+Read the requirements, approved decisions and outcome briefs (use `job item <design>` for local design). Inspect the target revision, callers and tests. For a port, pin the source and map the behavior to preserve. Choose the simplest design that satisfies the requirements and fits existing conventions. Explain the tradeoff behind consequential decisions, especially new abstractions, dependencies or compatibility changes.
+
+Write a blueprint inside the project. Use these exact Markdown headings at any level. Keep detail proportional to the change. When a boundary stays unchanged, identify the existing contract and explain how it applies.
+
+- **Architecture** — Trace the change from the real entry point to the observable result. Show data ownership, control flow, important invariants and how failures or partial updates are handled.
+- **Components** — Name the existing and proposed modules, paths or symbols. Assign responsibilities, dependencies and write ownership. Identify what to reuse and where components connect.
+- **Interfaces** — Specify the contracts callers and implementers rely on. Give concrete signatures, types or payload examples as appropriate, including results, errors, side effects and compatibility obligations. If no API changes, name the existing caller or observable boundary and the behavior that must remain stable. For an internal refactor, this can be the enclosing operation’s inputs, outputs and invariants.
+- **Implementation** — Give each outcome a recommended sequence of edits and wiring points. Resolve tricky logic with an algorithm, state transitions or pseudocode where useful. Distinguish required decisions from suggested mechanics. Leave routine local choices to the worker.
+- **Verification** — Map requirements and risks to focused checks with setup, action and expected results. Include representative success and relevant boundary or failure cases. Name existing tests to extend or commands to run.
+
+For scoped delivery, put common sections under `## Shared` and outcome-specific sections under the unique headings selected by each brief. For example, place the first three headings under Shared and repeat `### Implementation` and `### Verification` under each outcome. Every delivered slice must contain all five. Apply [work item sizing](../job-schema.md#work-item-sizing). Flag fragments without an independently testable result for regrouping by the orchestrator.
+
+Walk each slice against the baseline as if you had only that worker's inputs. Confirm referenced symbols exist or are marked as new, contracts agree across workers, and the checks would catch a wrong implementation. Resolve material choices before handoff. Report blockers and any necessary scope changes to the orchestrator. Supply the absolute blueprint path and evidence of the walkthrough.
 
 ## Revise the blueprint
 

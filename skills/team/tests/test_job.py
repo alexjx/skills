@@ -26,7 +26,19 @@ class JobFixture(unittest.TestCase):
         self.plan = self.project / "plan.md"
         self.plan.write_text("- [ ] Design <!-- hc:item design -->\n- [ ] Implement <!-- hc:item implement -->\n")
         self.blueprint = self.project / "cache-blueprint.md"
-        self.blueprint.write_text("# Cache blueprint\n\nInvalidate on update and delete.\n")
+        self.blueprint.write_text("""## Shared
+### Architecture
+Evict cached reads after a successful write.
+### Components
+Store owns commits. Cache owns eviction.
+### Interfaces
+Cache.evict(key) succeeds for an absent key.
+## Storage
+### Implementation
+Call evict after update and delete commit in Store.
+### Verification
+Prime the cache, update and read the new value. Delete and expect a miss.
+""")
         self.path = self.project / "job.json"
         self.runtime = Mock()
         terminal = {"foreground": {"cwd": str(self.project)}, "status": {"state": "idle"}}
@@ -269,6 +281,42 @@ class JobTests(JobFixture):
 
 
 class OutcomeTests(JobFixture):
+    def test_local_design_rejects_empty_and_fenced_sections(self):
+        self.manifest["designer"] = "lead"
+        job = self.load()
+        job.start()
+        self.assertEqual(job.item_detail("design")["briefs"]["implement"]["scope"], "src and tests")
+        original = self.blueprint.read_text()
+        contract = "Cache.evict(key) succeeds for an absent key."
+        for content in ("Just implement it.", original.replace(contract, ""),
+                        original.replace(contract, "N/A"), original.replace(contract, "Unchanged"),
+                        original.replace("### Interfaces", "```md\n### Interfaces\n```")):
+            self.blueprint.write_text(content)
+            with self.assertRaisesRegex(ValueError, "Interfaces"):
+                job.record_blueprint("design", str(self.blueprint), "Checked")
+            self.assertNotIn("design", job.verified)
+        self.blueprint.write_text(original.replace(contract, "Unchanged: " + contract))
+        job.record_blueprint("design", str(self.blueprint), "Checked")
+        self.assertIn("design", job.verified)
+
+    def test_delegated_design_checks_each_delivered_slice_before_unlocking_review(self):
+        outcomes = self.manifest["outcomes"]
+        outcomes["api"] = dict(outcomes["implement"], sections=["API"], action="Wire endpoint")
+        self.blueprint.write_text(self.blueprint.read_text() + "## API\n### Implementation\nCall Store.update.\n")
+        job = self.load()
+        ident = job.dispatch("design", "designer")["message_id"]
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+            opened = job.start(ident)
+            self.assertIn("Wire endpoint", opened["assignment"])
+            self.assertIn('"sections": ["API"]', opened["assignment"])
+            job.report(ident, "Ready")
+        with self.assertRaisesRegex(ValueError, "api: .*Verification"):
+            job.resolve(ident, "verified", "Checked", str(self.blueprint), False, False)
+        self.assertNotIn("design", self.load().verified)
+        self.blueprint.write_text(self.blueprint.read_text() + "### Verification\nGET returns updated value.\n")
+        job.resolve(ident, "verified", "Checked", str(self.blueprint), False, False)
+        self.assertIn("api.approve", job.status()["local"])
+
     def test_scaffold_and_local_review(self):
         self.plan.write_text("# Cache requirements\n")
         job = self.load()
@@ -309,7 +357,7 @@ class OutcomeTests(JobFixture):
         self.manifest["slots"]["check"] = dict(role="reviewer", workspace=str(self.project), write_scope="target")
         self.manifest["reviewer"] = "check"
         self.manifest["outcomes"]["implement"]["sections"] = ["Storage"]
-        self.blueprint.write_text("# Shared\nContract\n# Storage\nTTL\n# API\nHTTP")
+        self.blueprint.write_text(self.blueprint.read_text() + "TTL\n## API\nHTTP")
         job = self.load()
         job.start()
         job.bind("check", "t4")

@@ -9,8 +9,8 @@ from unittest.mock import patch
 SCRIPTS = str(Path(__file__).resolve().parents[1] / "scripts")
 sys.path.insert(0, SCRIPTS)
 try:
-    from hc_runtime import LAUNCH_LABEL, SUPERVISOR_LABEL, Runtime, discover_core
-    from hc_watchdog import AgentObservation, Config, DeliveryNotAttempted, instance_lock
+    from team_runtime import LAUNCH_LABEL, SUPERVISOR_LABEL, Runtime, discover_core
+    from team_server import AgentObservation, Config, DeliveryNotAttempted, instance_lock
 finally:
     sys.path.remove(SCRIPTS)
 
@@ -31,10 +31,10 @@ class RuntimeTests(unittest.TestCase):
         self.config = Config("run-1", "core-1", "t1", ["t1"], "watchdog-job=run-1",
                              self.root / "plan.md", self.root / "decision.json", self.root / "state.json",
                              cwd_prefix=self.project)
-        self.runtime = Runtime(self.config, self.config_path)
+        self.runtime = Runtime(self.config, self.config_path, self.project / "job.json")
 
     def test_discover_core_reads_server_status(self):
-        with patch("hc_runtime.hc_call", return_value={"core": {"id": "core-1"}}) as call:
+        with patch("team_runtime.hc_call", return_value={"core": {"id": "core-1"}}) as call:
             self.assertEqual(discover_core(), "core-1")
         call.assert_called_once_with(["server", "status", "--json"])
 
@@ -139,20 +139,20 @@ class RuntimeTests(unittest.TestCase):
                 self.runtime.launch_worker("t1", "reviewer-1", self.project, ["agent", "--model", "large"], "reviewer")
             call.assert_not_called()
 
-    def test_watchdog_launch_labels_supervisor_and_refuses_hidden_existing_lock(self):
+    def test_server_launch_labels_supervisor_and_refuses_hidden_existing_lock(self):
         parent = terminal("t1", self.project)
         with patch.object(self.runtime, "terminal", return_value=parent), \
-                patch.object(self.runtime, "_watchdog_record", return_value=None), \
+                patch.object(self.runtime, "_server_record", return_value=None), \
                 patch.object(self.runtime.client, "call", side_effect=[{}, {"address": "t2"}]) as call:
             with instance_lock(self.config.state):
                 with self.assertRaisesRegex(RuntimeError, "owns this state file"):
-                    self.runtime.ensure_watchdog()
+                    self.runtime.ensure_server()
             call.assert_not_called()
-            self.assertEqual(self.runtime.ensure_watchdog(), {"terminal": "t2", "state": "starting", "ready": False})
+            self.assertEqual(self.runtime.ensure_server(), {"terminal": "t2", "state": "starting", "ready": False})
         self.assertIn(f"{SUPERVISOR_LABEL}=run-1", call.call_args.args[0])
         self.assertNotIn("watchdog-job=run-1", call.call_args.args[0])
 
-    def test_watchdog_adopts_unlabeled_legacy_terminal_and_uses_its_snapshot(self):
+    def test_server_adopts_unlabeled_legacy_terminal_and_uses_its_snapshot(self):
         watchdog = terminal("t3", self.project, argv=["uv", "run", "--no-project", "/skills/hc_watchdog.py",
                                                        "run", "--config", str(self.config_path)])
         parent = terminal("t1", self.project, labels={"watchdog-job": "run-1"})
@@ -161,19 +161,19 @@ class RuntimeTests(unittest.TestCase):
                 patch.object(self.runtime.client, "list_terminals", return_value=[watchdog]), \
                 patch.object(self.runtime, "members", return_value={"t1": AgentObservation("working")}), \
                 patch.object(self.runtime.client, "call", return_value={"text": "12:00:00  Agents    t1 (orchestrator) working"}) as call:
-            result = self.runtime.ensure_watchdog()
+            result = self.runtime.ensure_server()
         self.assertEqual(result, {"terminal": "t3", "state": "ready", "ready": True, "unavailable_agents": []})
         call.assert_called_once_with(["read", "--json", "--lines", "100", "t3"])
 
-    def test_previous_finished_watchdog_does_not_block_new_run(self):
+    def test_previous_finished_server_does_not_block_new_run(self):
         watchdog = terminal("t3", self.project, state="finished", parent="t4", labels={SUPERVISOR_LABEL: "old"},
                             argv=["/skills/hc_watchdog.py", "run", "--config", str(self.config_path)])
         with patch.object(self.runtime.client, "verify_core"), \
                 patch.object(self.runtime.client, "list_terminals", return_value=[watchdog]):
-            self.assertEqual(self.runtime.watchdog_status(), {"terminal": None, "state": "missing", "ready": False})
+            self.assertEqual(self.runtime.server_status(), {"terminal": None, "state": "missing", "ready": False})
             watchdog["state"] = "live"
             with self.assertRaisesRegex(RuntimeError, "different run or Herdr parent"):
-                self.runtime.watchdog_status()
+                self.runtime.server_status()
 
 
 if __name__ == "__main__":

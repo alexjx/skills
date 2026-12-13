@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 
 with patch.object(sys, "path", [str(Path(__file__).parents[1] / "scripts"), *sys.path]):
-    from hc_job_spec import JobSpec, nonempty, token
+    from team_job_spec import JobSpec, nonempty, token
 
 
 class JobSpecTests(unittest.TestCase):

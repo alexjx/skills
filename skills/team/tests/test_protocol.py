@@ -5,8 +5,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import hc_protocol as protocol
-from hc_job import ASSIGNMENT_KINDS
+import team_protocol as protocol
+from team_job import ASSIGNMENT_KINDS
 
 
 class ProtocolTests(unittest.TestCase):

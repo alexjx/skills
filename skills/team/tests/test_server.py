@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
-    "hc_watchdog", Path(__file__).parents[1] / "scripts/hc_watchdog.py")
+    "team_server", Path(__file__).parents[1] / "scripts/team_server.py")
 w = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = w
 if SPEC.origin and Path(SPEC.origin).exists():
@@ -146,6 +146,19 @@ class FileTests(unittest.TestCase):
         self.assertEqual(w.read_decision(self.config), "complete")
         self.plan.write_text(self.plan.read_text() + "- [ ] Follow-up\n")
         self.assertIsNone(w.read_decision(self.config))
+
+    def test_standalone_decisions_cannot_complete_managed_jobs(self):
+        manifest = self.root / "job.json"
+        manifest.write_text("{}")
+        for name in ("job.server.json", "job.watchdog.json", "custom.json"):
+            target = self.root / name
+            target.write_text(self.config_path.read_text())
+            args = ["team_server.py", "complete", "--config", str(target), "--evidence", "Bypass"]
+            if name == "custom.json":
+                args += ["--job-file", str(manifest)]
+            with self.subTest(config=name), patch.object(sys, "argv", args):
+                self.assertEqual(w.main(), 2)
+                self.assertFalse(self.config.completion.exists())
 
     def test_missing_stale_partial_and_invalid_signals(self):
         self.assertIsNone(w.read_decision(self.config))
@@ -588,6 +601,90 @@ class FileTests(unittest.TestCase):
                 patch.object(w.time, "monotonic", side_effect=[0, 2]):
             self.assertEqual(w.run(cfg), 2)
         self.assertEqual(json.loads(cfg.state.read_text())["outcome"], "expired")
+
+    def test_server_pauses_resumes_and_retains_dashboard_after_completion(self):
+        cfg = self.config
+        stop = w.threading.Event()
+        snapshot = {"t1": w.AgentObservation("working", "orchestrator"), "t2": w.AgentObservation("idle")}
+
+        def transitions():
+            yield "monitoring", 1
+            w.request_monitoring(cfg, "t9", False)
+            yield "stopped", 1
+            w.request_monitoring(cfg, "t8", True)
+            yield "stopped", 1
+            w.request_monitoring(cfg, "t9", True)
+            yield "monitoring", 2
+            w.write_decision(cfg, "blocked", "Need input")
+            yield "blocked", 2
+            w.request_monitoring(cfg, "t9", True)
+            yield "blocked", 2
+            w.clear_block(cfg)
+            yield "stopped", 2
+            w.request_monitoring(cfg, "t9", True)
+            yield "monitoring", 3
+            w.write_decision(cfg, "complete", "Verified")
+            yield "complete", 3
+            w.request_monitoring(cfg, "t9", True)
+            yield "complete", 3
+
+        steps = transitions()
+        current = next(steps)
+        def inspect(_):
+            nonlocal current
+            expected, polls = current
+            state = w.load_state(cfg)
+            self.assertEqual(state["terminal"], "t9")
+            self.assertEqual(state["outcome"], expected)
+            self.assertEqual(state["ready"], expected == "monitoring")
+            self.assertEqual(observe.call_count, polls)
+            dashboard.update.assert_called_with(snapshot if state["ready"] else {}, expected)
+            current = next(steps, None)
+            if not current:
+                stop.set()
+
+        with w.instance_lock(cfg.state), patch.object(stop, "wait", side_effect=inspect), \
+                patch.object(w, "_dashboard") as dashboard, \
+                patch.object(w.HC, "snapshot", return_value=snapshot) as observe, \
+                patch.object(w.HC, "release_orchestrator") as release:
+            w.serve(cfg, "t9", stop, persistent=True)
+        release.assert_called_once()
+        self.assertEqual(w.load_state(cfg)["outcome"], "complete")
+
+    def test_reopening_completed_dashboard_never_polls_agents(self):
+        w.write_decision(self.config, "complete", "Independent verification")
+        stop = w.threading.Event()
+        with patch.object(stop, "wait", side_effect=lambda _: stop.set()), \
+                patch.object(w.HC, "snapshot") as observe, \
+                patch.object(w.HC, "release_orchestrator", side_effect=RuntimeError("Core unavailable")):
+            w.serve(self.config, "t9", stop, persistent=True)
+        observe.assert_not_called()
+        self.assertEqual(w.load_state(self.config)["outcome"], "complete")
+        stop.clear()
+        with patch.object(stop, "wait", side_effect=lambda _: stop.set()), \
+                patch.object(w.HC, "call") as request, patch.object(w, "_dashboard") as dashboard:
+            w.serve(self.config, "t10", stop, persistent=True)
+            dashboard.update.assert_called_once_with({}, "complete")
+        request.assert_not_called()
+
+    def test_broken_console_cannot_stop_monitoring(self):
+        stop = w.threading.Event()
+        with patch.object(stop, "wait", side_effect=lambda _: stop.set()), \
+                patch.object(w.HC, "snapshot", return_value={"t1": w.AgentObservation("idle")}) as snapshot, \
+                patch.object(w, "_dashboard") as dashboard:
+            dashboard.update.side_effect = RuntimeError("Detached console")
+            w.serve(self.config, "t9", stop, persistent=True)
+        snapshot.assert_called_once()
+        self.assertEqual(w.load_state(self.config)["outcome"], "stopped")
+
+    def test_persistent_server_sends_team_server_notice(self):
+        engine = w.Engine(self.config)
+        engine.state.update(terminal="t9", ready=True)
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step({"t1": "idle", "t2": "error"}, 0, send)
+            message = send.call_args.args[0]
+            self.assertIn("Type: TEAM_SERVER_WORKER_ERROR", message)
+            self.assertIn("The Team Server observed", message)
 
     def test_shutdown_marks_stopped_not_complete(self):
         stop = w.threading.Event()

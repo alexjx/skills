@@ -5,7 +5,7 @@
 Use this skill's script with an absolute manifest path. Examples abbreviate this command to `job`.
 
 ```sh
-uv run --no-project /abs/skills/team/scripts/hc_job.py --job-file /project/.agents/tasks/job-42/job.json
+uv run --no-project /abs/skills/team/scripts/team_job.py --job-file /project/.agents/tasks/job-42/job.json
 ```
 
 Create the Markdown plan in the project. Keep job files outside worker write scopes. Initialize from the designated orchestrator terminal.
@@ -15,6 +15,20 @@ job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md 
 ```
 
 Set the owners and slots in the generated manifest, then run `job start`. After planning, add designs and outcomes. Rerun `job start` if you add local design readings. Run `job scaffold` to append missing stage checklist links, then `job lint`. Repeat after adding outcomes. Preserve user acceptance checks as separate plan rows.
+
+## Task directory and worktrees
+
+`job init` creates `.agents/tasks/<job-id>/` under the project. Keep the manifest there as `job.json`, durable evidence and blueprints in `artifacts/`, and temporary logs, fixtures and test output in `tmp/`. Use slot subdirectories for concurrent scratch work. Leave permanent tests and fixtures in the implementation. The CLI does not delete artifacts or scratch files.
+
+Use the job CLI for each new temporary Git worktree. Set the slot workspace to the absolute task directory plus `worktrees/<slot>` before creation. From the orchestrator terminal, create it before binding or launching the worker. For example, to keep commits on a new branch starting at the agreed base, run
+
+```sh
+job worktree create coder-1 --base 4bd7121 --branch job-42-cache
+```
+
+The default base is HEAD. Omitting `--branch` creates a detached checkout. Keep the slot and path unchanged until removal. Existing user worktrees can still be assigned as external workspaces and stay outside managed cleanup.
+
+After verified integration and worker release, run `job worktree remove coder-1`. Preserve HEAD on a local branch or tag first. If removal reports changes, untracked or ignored files, inspect them and retain needed work before retrying. Never force removal. Blocked work and rework keep their checkouts. Removal preserves branches and tags. If the checkout was already removed through Git, retry the same command to reconcile the ledger. `job complete` requires every managed checkout to be reconciled.
 
 ## Manifest
 
@@ -28,12 +42,12 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
   "slots": {
     "lead": {"role": "orchestrator", "workspace": "/project"},
     "check": {
-      "role": "reviewer", "workspace": "/project/worktrees/integration",
+      "role": "reviewer", "workspace": "/project/.agents/tasks/job-42/worktrees/check",
       "launch": ["codex", "--no-daemon", "--model", "LARGE_MODEL"],
       "write_scope": "Integration branch and tests"
     },
     "coder-1": {
-      "role": "coder", "workspace": "/project/worktrees/cache",
+      "role": "coder", "workspace": "/project/.agents/tasks/job-42/worktrees/coder-1",
       "launch": ["codex", "--no-daemon", "--oss", "--local-provider", "ollama", "--model", "SMALL_LOCAL_MODEL"],
       "reset": "/new",
       "write_scope": "src/cache and its tests"
@@ -92,6 +106,6 @@ For example, assign cache invalidation on update and delete with its read-back t
 
 ## Existing jobs
 
-If a saved opening or reply command points to the previous skill directory, use this skill’s `scripts/hc_job.py` with the same manifest path, IDs and arguments.
+Existing `hc_job.py` commands still work. If a saved opening or reply command points to the previous skill directory, use this skill’s `scripts/team_job.py` with the same manifest path, IDs and arguments.
 
-Resume versions 1–3 under their saved item definitions, checklist links and reply formats. Keep manual review and integration rows for combined roles. For pre-ledger jobs reconcile outstanding messages first, retain the original plan and records, and use `init --watchdog-config` to adopt the existing watchdog. Carry verified artifacts forward as inputs.
+Resume versions 1–3 under their saved item definitions, checklist links and reply formats. Keep manual review and integration rows for combined roles. For pre-ledger jobs reconcile outstanding messages first, retain the original plan and records, and use `init --server-config` to adopt the existing monitoring configuration. Carry verified artifacts forward as inputs.

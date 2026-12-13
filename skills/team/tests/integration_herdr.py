@@ -1,6 +1,6 @@
 """Explicit real-hc smoke test in a private HC_SESSION and XDG tree.
 
-Run after unit tests: uv run --no-project tests/integration_hc.py
+Run after unit tests: uv run --no-project tests/integration_herdr.py
 All synthetic terminals and the isolated server are cleaned up in finally.
 """
 import json
@@ -14,8 +14,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/hc_watchdog.py"
-JOB_SCRIPT = SCRIPT.with_name("hc_job.py")
-FIXTURE = Path(__file__).parent / "fixtures/hc_agent.py"
+JOB_SCRIPT = SCRIPT.with_name("team_job.py")
+FIXTURE = Path(__file__).parent / "fixtures/herdr_agent.py"
 SCRATCH = ROOT / ".agents/tasks/watchdog-poc" / uuid.uuid4().hex[:8]
 SCRATCH.mkdir(parents=True)
 env = os.environ.copy()
@@ -303,11 +303,38 @@ def run_job_cli(*, combined=False):
     job("scaffold")
     job("scaffold")
     assert plan.read_text().count("<!-- hc:item ") == 5
-    started = job("watchdog", "start")
+    def wait_server(state):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            info = job("server", "status")
+            if info["state"] == state:
+                return info
+            time.sleep(0.2)
+        raise AssertionError((state, info, hc("read", "--json", watcher)))
+
+    started = job("server", "start")
     watcher = started["terminal"]
     terminals.append(watcher)
     assert started["ready"], (started, hc("get", watcher), hc("read", "--json", watcher))
-    assert job("watchdog", "start")["terminal"] == watcher
+    legacy = JOB_SCRIPT.with_name("hc_job.py")
+    assert json.loads(command(["uv", "run", "--no-project", str(legacy), "--job-file", str(manifest),
+                               "watchdog", "start"], caller=lead))["terminal"] == watcher
+    assert job("server", "stop")["state"] == "stopped"
+    assert job("server", "start")["ready"]
+    job("block", "--evidence", "Await human input")
+    assert wait_server("blocked")["terminal"] == watcher
+    job("server", "clear-block")
+    assert job("server", "start")["ready"]
+    hc("wait", watcher, "--output", "AGENTS", "--timeout", "10")
+    hc("keys", watcher, "tab", "enter")
+    hc("wait", watcher, "--output", "Acceptance", "--timeout", "10")
+    hc("keys", watcher, "esc")
+    if combined:
+        assert job("server", "shutdown")["state"] == "finished"
+        restarted = job("server", "start")
+        assert restarted["ready"] and restarted["terminal"] != watcher
+        watcher = restarted["terminal"]
+        terminals.append(watcher)
     workers = {}
     for role in roles:
         worker = job("launch", role)["terminal"]
@@ -397,14 +424,22 @@ Check that --limit 0 exits with status 2.
         )
     assert job("status", "--full")["unbound_slots"] == sorted(roles)
     job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
-    hc("wait", watcher, "--timeout", "15")
-    assert hc("get", watcher)["exit_code"] == 0
+    assert wait_server("complete")["terminal"] == watcher
+    assert hc("get", watcher)["state"] == "live"
     assert "watchdog-job" not in hc("get", lead)["labels"]
+    assert job("server", "shutdown")["state"] == "finished"
+    if combined:
+        reopened = job("server", "start")
+        terminals.append(reopened["terminal"])
+        assert reopened["state"] == "complete" and not reopened["ready"]
+        assert "watchdog-job" not in hc("get", lead)["labels"]
+        assert job("server", "shutdown")["state"] == "finished"
     print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],
                       "checks": ["design staffing", "verified blueprint delivered at coder start",
                                  "role guides and assignment opening", "generated reply", "item verification",
                                  "brief approval", "candidate review", "integration", "idempotent checklist scaffold",
-                                 "worker release", "job completion", "orchestrator label release"]}))
+                                 "worker release", "job completion", "orchestrator label release",
+                                 "Team Server pause and resume", "TUI inspection", "persistent dashboard"]}))
 
 
 try:

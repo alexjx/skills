@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from hc_watchdog import Config
+from team_server import Config
 
 
 ROLES = {"orchestrator", "planner", "designer", "coder", "reviewer", "integrator"}
@@ -253,9 +253,10 @@ class JobSpec:
     @classmethod
     def load(cls, path: Path) -> JobSpec:
         raw = object_fields(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object),
-                            "job manifest", required={"job_id", "project", "plan", "watchdog_config",
+                            "job manifest", required={"job_id", "project", "plan",
                                                       "orchestrator", "slots", "items"},
-                            optional={"max_parallel", "version", "designer", "reviewer", "outcomes"})
+                            optional={"server_config", "watchdog_config", "max_parallel", "version",
+                                      "designer", "reviewer", "outcomes"})
         version = raw.get("version", 1)
         if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION}:
             raise ValueError("Unknown job manifest version")
@@ -265,12 +266,14 @@ class JobSpec:
         if plan == project or not plan.is_relative_to(project) or not plan.is_file():
             raise ValueError("plan must be an existing file inside the project")
 
-        watchdog_config = absolute_path(raw["watchdog_config"], "watchdog_config")
+        if ("server_config" in raw) == ("watchdog_config" in raw):
+            raise ValueError("Specify exactly one server_config or legacy watchdog_config")
+        watchdog_config = absolute_path(raw.get("server_config", raw.get("watchdog_config")), "server_config")
         config = Config.load(watchdog_config)
         if config.plan != plan:
-            raise ValueError("Watchdog config and manifest must use the same plan")
+            raise ValueError("Team Server config and manifest must use the same plan")
         if config.cwd_prefix is not None and config.cwd_prefix != project:
-            raise ValueError("Watchdog config cwd_prefix must match the manifest project")
+            raise ValueError("Team Server config cwd_prefix must match the manifest project")
 
         orchestrator = token(raw["orchestrator"], "orchestrator")
         if not isinstance(raw["slots"], dict) or not isinstance(raw["items"], dict):

@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from hc_job import Job, execute, init, state_path
-from hc_protocol import parse_message
-from hc_watchdog import AgentObservation, read_decision
+from team_job import Job, execute, init, state_path
+from team_protocol import parse_message
+from team_server import AgentObservation, read_decision
 
 
 class JobFixture(unittest.TestCase):
@@ -43,12 +43,12 @@ Prime the cache, update and read the new value. Delete and expect a miss.
         self.runtime = Mock()
         terminal = {"foreground": {"cwd": str(self.project)}, "status": {"state": "idle"}}
         self.runtime.verify_route.return_value = (terminal, terminal)
-        self.runtime.watchdog_status.return_value = {"ready": True}
+        self.runtime.server_status.return_value = {"ready": True}
         self.runtime.send.return_value = {"turn": 4}
         self.runtime.members.return_value = {ident: AgentObservation("idle") for ident in ("t1", "t2", "t3")}
         args = SimpleNamespace(id="cache-job", orchestrator="lead", project=self.project,
                                plan=self.plan, terminal="t1", watchdog_config=None)
-        with patch("hc_job.discover_core", return_value="test-core"), patch("hc_job.Runtime", return_value=self.runtime):
+        with patch("team_job.discover_core", return_value="test-core"), patch("team_job.Runtime", return_value=self.runtime):
             init(args, self.path)
         self.manifest = json.loads(self.path.read_text())
         self.manifest.update(designer="designer", reviewer="lead")
@@ -236,15 +236,15 @@ class JobTests(JobFixture):
             opened = job.start(dispatch["message_id"])
         self.assertEqual(opened["guides"][1], {"path": str(self.blueprint), "text": self.blueprint.read_text()})
 
-    def test_dispatch_preserves_active_work_and_obeys_watchdog_and_concurrency(self):
+    def test_dispatch_preserves_active_work_and_obeys_server_and_concurrency(self):
         self.manifest["max_parallel"] = 1
         self.manifest["items"]["follow-up-design"] = {
             **self.manifest["items"]["design"], "action": "Design a separate change"}
         job = self.load()
-        self.runtime.watchdog_status.return_value = {"ready": False}
-        with self.assertRaisesRegex(ValueError, "watchdog"):
+        self.runtime.server_status.return_value = {"ready": False}
+        with self.assertRaisesRegex(ValueError, "Team Server"):
             job.dispatch("design", "designer")
-        self.runtime.watchdog_status.return_value = {"ready": True}
+        self.runtime.server_status.return_value = {"ready": True}
         self.verify(job, "design", "designer", str(self.blueprint))
         job.mark_context("designer", "follow-up-design", "Separate design context verified")
         job.dispatch("follow-up-design", "designer")
@@ -281,6 +281,25 @@ class JobTests(JobFixture):
 
 
 class OutcomeTests(JobFixture):
+    def test_dispatch_restarts_missing_server_but_respects_manual_pause(self):
+        job = self.load()
+        self.runtime.server_status.return_value = {"state": "stopped", "ready": False}
+        with self.assertRaisesRegex(ValueError, "Team Server"):
+            job.dispatch("design", "designer")
+        self.runtime.ensure_server.assert_not_called()
+        self.runtime.server_status.return_value = {"state": "finished", "ready": False}
+        self.runtime.ensure_server.return_value = {"state": "ready", "ready": True}
+        job.dispatch("design", "designer")
+        self.runtime.ensure_server.assert_called_once_with()
+
+    def test_resume_waits_until_the_server_observes_the_request(self):
+        job = self.load()
+        self.runtime.ensure_server.return_value = {"state": "starting", "ready": False}
+        self.runtime.server_status.side_effect = [
+            {"state": "stopped", "ready": False}, {"state": "ready", "ready": True}]
+        with patch("team_job.time.sleep"):
+            self.assertTrue(job.start_server()["ready"])
+
     def test_local_design_rejects_empty_and_fenced_sections(self):
         self.manifest["designer"] = "lead"
         job = self.load()
@@ -400,11 +419,11 @@ class OutcomeTests(JobFixture):
         with self.assertRaises(subprocess.TimeoutExpired):
             job.dispatch("design", "designer")
         ident = next(iter(job.assignments))
-        self.runtime.watchdog_status.return_value = {"ready": False}
-        with self.assertRaisesRegex(ValueError, "watchdog"):
+        self.runtime.server_status.return_value = {"ready": False}
+        with self.assertRaisesRegex(ValueError, "Team Server"):
             job.recover_delivery(ident, "retry", "Absent")
         job.decide("blocked", "Need user")
-        self.runtime.watchdog_status.return_value = {"ready": True}
+        self.runtime.server_status.return_value = {"ready": True}
         with self.assertRaisesRegex(ValueError, "terminal job decision"):
             job.recover_delivery(ident, "retry", "Absent")
         with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):

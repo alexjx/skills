@@ -6,16 +6,18 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
-from hc_watchdog import (
+from team_server import (
     HC, QUIET_STATES, ROLE_LABEL, ROLE_NAME, TERMINAL_ID, AgentObservation, Config,
-    DeliveryNotAttempted, core_id, hc_call, instance_lock, local_directories, read_decision,
+    DeliveryNotAttempted, core_id, hc_call, instance_lock, load_state, local_directories, read_decision,
+    request_monitoring,
 )
 
 SUPERVISOR_LABEL = "watchdog-supervisor"
 LAUNCH_LABEL = "watchdog-launch"
 TERMINAL_NAME = re.compile(r"[a-z0-9_-]{1,32}")
-WATCHDOG_SCRIPT = Path(__file__).with_name("hc_watchdog.py").resolve()
+SERVER_SCRIPT = Path(__file__).with_name("team_server.py").resolve()
 WATCHDOG_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\s+(Agents|Changes)\s", re.MULTILINE)
 
 
@@ -50,13 +52,14 @@ def launch_directory(terminal):
 
 
 class Runtime:
-    def __init__(self, config: Config, config_path: Path):
+    def __init__(self, config: Config, config_path: Path, job_file: Path | None = None):
         self.cfg = config
         self.config_path = Path(config_path).resolve()
+        self.job_file = job_file
         self.client = HC(config)
         self.job_label, self.job_label_value = config.label.split("=", 1)
         if self.job_label in {ROLE_LABEL, SUPERVISOR_LABEL, LAUNCH_LABEL}:
-            raise ValueError(f"Reserved watchdog job label: {self.job_label}")
+            raise ValueError(f"Reserved Team Server job label: {self.job_label}")
 
     def _terminal(self, ident):
         validate_terminal(ident)
@@ -130,13 +133,13 @@ class Runtime:
         target = self.verify_route(sender, terminal)[1]
         labels = self._check_label_owner(target)
         if SUPERVISOR_LABEL in labels:
-            raise ValueError("The watchdog cannot be used as a worker")
+            raise ValueError("The Team Server cannot be used as a worker")
         self.client.call(["label", "--json", terminal, self.cfg.label, self._role_label(role)], caller=sender)
 
     def release_worker(self, sender, terminal) -> None:
         self._worker_id(terminal)
         if terminal in self.cfg.agents:
-            raise RuntimeError(f"Update the watchdog configuration before releasing required agent {terminal}")
+            raise RuntimeError(f"Update the Team Server configuration before releasing required agent {terminal}")
         self.client.verify_core()
         source = self._terminal(sender)
         source_directory = self.client.live_directory(source, sender)
@@ -201,16 +204,16 @@ class Runtime:
             raise ValueError("Unsupported hc run response")
         return validate_terminal(result.get("address"))
 
-    def _watchdog_invocation(self, record):
+    def _server_invocation(self, record):
         argv = record.get("argv")
         if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
             return False
-        return any(Path(script).name == WATCHDOG_SCRIPT.name and verb == "run" and option == "--config"
+        return any(Path(script).name in {SERVER_SCRIPT.name, "hc_server.py", "hc_watchdog.py"} and verb == "run" and option == "--config"
                    and Path(path).is_absolute() and Path(path).resolve() == self.config_path
                    for script, verb, option, path in
                    zip(argv, argv[1:], argv[2:], argv[3:]))
 
-    def _watchdog_record(self):
+    def _server_record(self):
         active = []
         history = []
         self.client.verify_core()
@@ -221,26 +224,31 @@ class Runtime:
             labels = record.get("labels")
             run_id = labels.get(SUPERVISOR_LABEL) if isinstance(labels, dict) else None
             live = record.get("state") == "live"
-            matches = self._watchdog_invocation(record)
+            matches = self._server_invocation(record)
             if run_id == self.cfg.run_id and not matches and live:
-                raise RuntimeError(f"Watchdog {ident} uses a different config for this run")
+                raise RuntimeError(f"Team Server {ident} uses a different config for this run")
             if not matches:
                 continue
+            argv = record["argv"]
+            if live and self.job_file and "--job-file" in argv:
+                index = argv.index("--job-file") + 1
+                if index >= len(argv) or Path(argv[index]).resolve() != self.job_file:
+                    raise RuntimeError(f"Team Server {ident} uses a different manifest")
             if run_id not in {None, self.cfg.run_id} or record.get("parent") not in {None, self.cfg.orchestrator}:
                 if live:
-                    raise RuntimeError(f"Watchdog {ident} belongs to a different run or Herdr parent")
+                    raise RuntimeError(f"Team Server {ident} belongs to a different run or Herdr parent")
                 continue
             if live:
                 active.append(record)
             elif record.get("state") == "finished":
                 history.append(record)
         if len(active) > 1:
-            raise RuntimeError("Multiple live watchdog terminals share the same config")
+            raise RuntimeError("Multiple live Team Server terminals share the same config")
         if active:
             return active[0]
         return max(history, key=lambda record: record.get("created_ms", 0), default=None)
 
-    def _watchdog_directory(self, record):
+    def _server_directory(self, record):
         ident = record["address"]
         directory = self.client.live_directory(record, ident)
         if self.cfg.cwd_prefix is not None:
@@ -251,7 +259,7 @@ class Runtime:
                                 if orchestrator["state"] == "live" else launch_directory(orchestrator))
             self._check_scope(directory, orchestrator_dir)
 
-    def _watchdog_status(self, record):
+    def _server_status(self, record):
         if record is None:
             return {"terminal": None, "state": "missing", "ready": False}
         ident = record["address"]
@@ -260,58 +268,95 @@ class Runtime:
         foreground = record.get("foreground")
         if not isinstance(foreground, dict) or foreground.get("cwd") is None:
             return {"terminal": ident, "state": "starting", "ready": False}
-        self._watchdog_directory(record)
-        result = self.client.call(["read", "--json", "--lines", "100", ident])
-        text = result.get("text") if isinstance(result, dict) else None
-        if not isinstance(text, str):
-            raise ValueError(f"Unsupported hc terminal read for {ident}")
-        if WATCHDOG_EVENT.search(text):
-            members = self.members()
-            missing = [agent for agent in self.cfg.agents if members[agent].status in {None, "missing", "finished"}]
-            return {"terminal": ident, "state": "starting" if missing else "ready", "ready": not missing,
-                    "unavailable_agents": missing}
-        return {"terminal": ident, "state": "starting", "ready": False}
+        self._server_directory(record)
+        starting = {"terminal": ident, "state": "starting", "ready": False}
+        if "--job-file" in record["argv"]:
+            state = load_state(self.cfg)
+            if state.get("terminal") != ident:
+                return starting
+            if state["outcome"] != "monitoring":
+                return {**starting, "state": state["outcome"]}
+            if not state.get("ready") or read_decision(self.cfg):
+                return starting
+        else:
+            # Legacy monitors announced readiness through the terminal log.
+            result = self.client.call(["read", "--json", "--lines", "100", ident])
+            text = result.get("text") if isinstance(result, dict) else None
+            if not isinstance(text, str):
+                raise ValueError(f"Unsupported hc terminal read for {ident}")
+            if not WATCHDOG_EVENT.search(text):
+                return starting
+        members = self.members()
+        missing = [agent for agent in self.cfg.agents if members[agent].status in {None, "missing", "finished"}]
+        return {"terminal": ident, "state": "starting" if missing else "ready", "ready": not missing,
+                "unavailable_agents": missing}
 
-    def watchdog_status(self) -> dict:
-        return self._watchdog_status(self._watchdog_record())
+    def server_status(self) -> dict:
+        return self._server_status(self._server_record())
 
-    def ensure_watchdog(self) -> dict:
-        existing = self._watchdog_record()
-        if decision := read_decision(self.cfg):
-            if existing and existing["state"] == "live":
-                return self._watchdog_status(existing)
-            raise RuntimeError(f"The watchdog already recorded a {decision} decision")
-        sender = self.cfg.orchestrator
-        orchestrator = self.terminal(sender)
-        directory = self.client.live_directory(orchestrator, sender)
-        self._check_scope(directory)
-        labels = self._check_label_owner(orchestrator)
+    def ensure_server(self) -> dict:
+        existing = self._server_record()
+        decision = read_decision(self.cfg)
         active = existing is not None and existing["state"] == "live"
+        if decision and active:
+            return self._server_status(existing)
+        sender = self.cfg.orchestrator
+        if decision and self.cfg.cwd_prefix:
+            # Inspect a finished job without reclaiming its orchestrator.
+            directory = self.cfg.cwd_prefix
+            parent = ["--no-parent"]
+        else:
+            orchestrator = self.terminal(sender)
+            directory = self.client.live_directory(orchestrator, sender)
+            parent = ["--parent", sender, "--outlive-parent"]
+        self._check_scope(directory)
         if not active:
             # A legacy launch can hold this lock even if its command is hidden by a shell wrapper.
             with instance_lock(self.cfg.state):
                 pass
-        if labels.get(self.job_label) != self.job_label_value:
+        if not decision and self._check_label_owner(orchestrator).get(self.job_label) != self.job_label_value:
             self.client.call(["label", "--json", sender, self.cfg.label], caller=sender)
         if active:
-            return self._watchdog_status(existing)
-        name = "watchdog-" + hashlib.sha256(str(self.config_path).encode()).hexdigest()[:16]
-        result = self.client.call(["run", "--bg", "--json", "--parent", sender, "--outlive-parent", "--no-notify",
+            status = self._server_status(existing)
+            if status["state"] not in {"ready", "starting"}:
+                request_monitoring(self.cfg, existing["address"], True)
+                status["state"] = "starting"
+            return status
+        if not self.job_file:
+            raise ValueError("A job manifest is required to start a Team Server")
+        name = "team-" + hashlib.sha256(str(self.config_path).encode()).hexdigest()[:16]
+        result = self.client.call(["run", "--bg", "--json", *parent, "--no-notify",
                                    "--cwd", str(directory), "--name", name,
                                    "--label", f"{SUPERVISOR_LABEL}={self.cfg.run_id}", "--", "uv", "run",
-                                   "--no-project", str(WATCHDOG_SCRIPT), "run", "--config", str(self.config_path)],
-                                  caller=sender)
+                                   "--no-project", str(SERVER_SCRIPT), "run", "--config", str(self.config_path),
+                                   "--job-file", str(self.job_file)], caller=None if decision else sender)
         ident = self._launch_address(result)
         # PTY foreground metadata and the initial snapshot can arrive after hc run returns.
         return {"terminal": ident, "state": "starting", "ready": False}
 
-    def stop_watchdog(self) -> dict:
-        record = self._watchdog_record()
+    def pause_server(self) -> dict:
+        record = self._server_record()
+        if not record or record["state"] == "finished":
+            return self._server_status(record)
+        if "--job-file" not in record["argv"]:
+            return self.shutdown_server()
+        self._server_directory(record)
+        request_monitoring(self.cfg, record["address"], False)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = self.server_status()
+            if status["state"] not in {"ready", "starting"}:
+                return status
+            time.sleep(0.2)
+        raise RuntimeError("Team Server has not acknowledged stop. Check server status")
+
+    def shutdown_server(self) -> dict:
+        record = self._server_record()
         if record is None or record["state"] == "finished":
-            return self._watchdog_status(record)
-        self._watchdog_directory(record)
+            return self._server_status(record)
+        self._server_directory(record)
         ident = record["address"]
-        result = self.client.call(["kill", "--json", ident], caller=self.cfg.orchestrator)
+        result = self.client.call(["kill", "--json", ident])
         if not isinstance(result, dict) or result.get("address") != ident or result.get("state") != "finished":
-            raise RuntimeError(f"Stop outcome for Herdr watchdog {ident} could not be confirmed")
-        return self._watchdog_status(result)
+            raise RuntimeError(f"Stop outcome for Herdr Team Server {ident} could not be confirmed")
+        return self._server_status(result)

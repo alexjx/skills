@@ -2,6 +2,8 @@
 
 ## Staff the roles
 
+Create [temporary worktrees](job-schema.md#task-directory-and-worktrees) before launching workers.
+
 Record each designated slot's model, provider, client, workspace, write scope, launch command and reset permission in the plan. The orchestrator runs in the current terminal and shares its model with any roles it covers. Verify that session first. If it cannot meet the agreed model choice, arrange the correct session before initialization.
 
 Use `hc ls --json` to identify existing panels. Use `job bind <slot> <terminal>` for an approved existing panel, or `job launch <slot>` with [per-slot model arguments](job-schema.md#model-selection). Verify the active provider and model from client status or startup output on launch, binding, reset and resume. Include the observation in context evidence. If unclear or mismatched, reconcile before dispatch. Never silently downgrade review or switch local work to a hosted provider.
@@ -42,4 +44,4 @@ A report ends a worker's turn. Keep the coding session and worktree available th
 
 When the role's final handoff is verified and the session is idle, done, or exited, reconcile the assignment and run `job release <slot>`. For a terminal launched by this job, run `hc kill <terminal>` if it is live, then `hc rm <terminal>` once it has exited. A pre-existing terminal returns to its owner after release.
 
-If a worker exits early, keep it on the watchdog roster while reconciling its assignment and verifying the last checkpoint. Resume the same worker if possible. Otherwise record why and follow the plan's reassignment process using the checkpoint, prior reports, and outstanding findings.
+Once the worker has left its managed checkout, [remove that worktree](job-schema.md#task-directory-and-worktrees). If a worker exits early, keep it on the Team Server roster while reconciling its assignment and verifying the last checkpoint. Resume the same worker if possible. Otherwise record why and follow the plan's reassignment process using the checkpoint, prior reports, and outstanding findings.

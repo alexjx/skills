@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import shlex
 
-from hc_watchdog import ROLE_NAME, TERMINAL_ID
+from team_server import ROLE_NAME, TERMINAL_ID
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 MESSAGE_KIND = re.compile(r"[A-Z][A-Z0-9_]*")
@@ -22,7 +22,7 @@ ROLE_GUIDES = {
     "designer": "roles/designer.md",
     "integrator": "roles/reviewer.md",
 }
-JOB_SCRIPT = Path(__file__).resolve().with_name("hc_job.py")
+JOB_SCRIPT = Path(__file__).resolve().with_name("team_job.py")
 
 
 def single_line(value, name):

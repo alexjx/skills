@@ -333,7 +333,14 @@ class OutcomeTests(JobFixture):
         with self.assertRaisesRegex(ValueError, "Unverified dependencies"):
             job.record_local("implement.integrate", "def", "Premature", "reviewer")
         self.assertEqual(job.compact(job.status())["outcomes"]["implement"], ["review", "ready"])
+        with self.assertRaisesRegex(ValueError, "candidate revision"):
+            job.record_local("implement.review", "stale", "Wrong revision", "reviewer")
+        self.assertNotIn("implement.review", job.verified)
         job.record_local("implement.review", "abc", "Approved abc", "reviewer")
+        # Older ledgers could record a review of an unrelated revision.
+        with patch.dict(job.verified["implement.review"], artifact="stale"):
+            with self.assertRaisesRegex(ValueError, "candidate revision"):
+                job.record_local("implement.integrate", "def", "Stale approval", "reviewer")
         with self.assertRaisesRegex(ValueError, "Verify all"):
             job.decide("complete", "Premature")
         job.record_local("implement.integrate", "def", "Integrated abc, smoke test passed", "reviewer")
@@ -378,7 +385,11 @@ class OutcomeTests(JobFixture):
         job.reopen("implement", "Fix TTL")
         self.assertIn("implement.approve", job.verified)
         self.verify(job, "implement", "coder", "second")
-        self.verify(job, "implement.review", "check", "second")
+        with self.assertRaisesRegex(ValueError, "candidate revision"):
+            self.verify(job, "implement.review", "check", "first")
+        pending, = job.active()
+        job.resolve(parse_message(pending["text"]).message_id, "verified", "Checked second",
+                    "second", False, False)
         job.mark_context("check", "implement.integrate", "Approved revision")
         integration = self.verify(job, "implement.integrate", "check", "merged")
         self.assertIn("second", job.assignments[integration]["brief"])

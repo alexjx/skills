@@ -108,6 +108,20 @@ class RuntimeTests(unittest.TestCase):
             self.runtime.reset_worker("t1", "t2", "/new")
         call.assert_called_once_with(["keys", "--json", "t2", "/", "n", "e", "w", "enter"], caller="t1")
 
+    def test_model_arguments_reach_herdr_unchanged_for_each_role(self):
+        launches = {
+            "designer": ["codex", "--model", "large-design"],
+            "reviewer": ["codex", "--model", "large-review"],
+            "coder": ["codex", "--oss", "--local-provider", "ollama", "--model", "tiny:latest"],
+        }
+        with patch.object(self.runtime, "terminal", return_value=terminal("t1", self.project)), \
+                patch.object(self.runtime.client, "list_terminals", return_value=[]), \
+                patch.object(self.runtime.client, "call", return_value={"address": "t2"}) as call:
+            for role, argv in launches.items():
+                self.runtime.launch_worker("t1", role, self.project, argv, role)
+                command = call.call_args.args[0]
+                self.assertEqual(command[command.index("--") + 1:], argv)
+
     def test_named_worker_recovers_matching_launch_without_starting_second_process(self):
         parent = terminal("t1", self.project)
         with patch.object(self.runtime, "terminal", return_value=parent), \
@@ -121,6 +135,8 @@ class RuntimeTests(unittest.TestCase):
                                                     LAUNCH_LABEL: label})]
             call.reset_mock()
             self.assertEqual(self.runtime.launch_worker("t1", "reviewer-1", self.project, ["agent"], "reviewer"), "t2")
+            with self.assertRaisesRegex(RuntimeError, "already belongs"):
+                self.runtime.launch_worker("t1", "reviewer-1", self.project, ["agent", "--model", "large"], "reviewer")
             call.assert_not_called()
 
     def test_watchdog_launch_labels_supervisor_and_refuses_hidden_existing_lock(self):

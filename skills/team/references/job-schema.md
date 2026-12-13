@@ -29,11 +29,13 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
     "lead": {"role": "orchestrator", "workspace": "/project"},
     "check": {
       "role": "reviewer", "workspace": "/project/worktrees/integration",
+      "launch": ["codex", "--no-daemon", "--model", "LARGE_MODEL"],
       "write_scope": "Integration branch and tests"
     },
     "coder-1": {
       "role": "coder", "workspace": "/project/worktrees/cache",
-      "launch": ["codex", "--no-daemon"], "reset": "/new",
+      "launch": ["codex", "--no-daemon", "--oss", "--local-provider", "ollama", "--model", "SMALL_LOCAL_MODEL"],
+      "reset": "/new",
       "write_scope": "src/cache and its tests"
     }
   },
@@ -64,6 +66,12 @@ For version 4, `job item <design>` and delegated design assignments include the 
 
 Use `depends_on` on outcomes for other outcomes that must be integrated first. Give independent outcomes the same `integration_group` ID for one integration after all reviews. Otherwise the reviewer integrates one outcome at a time. Keep generated stage IDs unique and within 64 characters.
 
+## Model selection
+
+Replace the example model IDs with available models and use a client executable that supports the shown arguments. The example assumes a running Ollama service with a tool-capable model installed. For a cheap hosted coder use `["codex", "--no-daemon", "--model", "SMALL_HOSTED_MODEL"]`. A separate designer can use the reviewer's launch pattern with its own large model.
+
+Herdr passes each launch array as arguments. Binding an existing terminal does not change its model. A local inference endpoint alone cannot act as a worker. Use an interactive coding client that can run the supplied job commands and access the project. Keep credentials out of launch arguments and job files.
+
 ## Stages
 
 | Stage ID | Owner | Verified artifact |
@@ -71,7 +79,7 @@ Use `depends_on` on outcomes for other outcomes that must be integrated first. G
 | `design` | Designer | Absolute blueprint path inside the project |
 | `cache.approve` | Reviewer | Approved brief identifier |
 | `cache` | Coding worker | Candidate revision |
-| `cache.review` | Reviewer | Approved candidate revision |
+| `cache.review` | Reviewer | Exact same revision ID recorded for `cache` |
 | `cache.integrate` or `<group>.integrate` | Reviewer | Integrated revision with sources and checks in evidence |
 
 `job status` counts integrated outcomes and shows each unfinished outcome's first outstanding stage. `ready` lists dispatch options, `local` lists orchestrator duties. Verified stage commands return `unlocked` for stages whose dependencies just cleared. Check worker availability before dispatch. When `check_context` appears, inspect the terminal and verify the context for that stage. Use `job item <stage>` for dependencies and brief details, `job status --full` for worker context, eligibility reasons and evidence. Use `job sync-checklist` to project verified stages onto linked rows. The orchestrator checks unlinked requirements separately.

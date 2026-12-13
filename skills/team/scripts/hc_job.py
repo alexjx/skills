@@ -449,6 +449,17 @@ class Job:
             self.require_quiet(record["worker"])
         return self.deliver(record, quiet=assignment)
 
+    def verified_artifact(self, item_id, artifact):
+        artifact = nonempty(artifact, "verified artifact or exact revision")
+        name, outcome = self.outcome_for(item_id)
+        if outcome and item_id == outcome.stages["review"]:
+            candidate = self.verified.get(name, {}).get("artifact")
+            if not candidate:
+                raise ValueError(f"Verify the candidate revision for {name} before review")
+            if artifact != candidate:
+                raise ValueError(f"Review of {name} must identify the exact candidate revision {candidate}")
+        return artifact
+
     def resolve(self, ident, decision, evidence, artifact, recovered, progress):
         self.require_orchestrator_guides()
         record = self.assignments[ident]
@@ -463,7 +474,7 @@ class Job:
             if record.get("started") is False:
                 raise ValueError(f"The worker must open assignment {ident} before it can be verified")
             self.lint()
-            artifact = nonempty(artifact, "verified artifact or exact revision")
+            artifact = self.verified_artifact(item_id, artifact)
             if self.spec.version >= BLUEPRINT_VERSION and self.spec.items[item_id].role == "designer":
                 blueprint = self.read_blueprint(item_id, artifact)
                 artifact = blueprint["path"]
@@ -519,7 +530,7 @@ class Job:
             raise ValueError(f"Reconcile or reopen {item_id} before recording this stage")
         if reason := self.local_wait(item):
             raise ValueError(reason)
-        artifact = nonempty(artifact, "verified artifact or exact revision")
+        artifact = self.verified_artifact(item_id, artifact)
         ident = f"{item_id}-{uuid.uuid4().hex[:8]}"
         record = {"item": item_id, "worker": self.spec.orchestrator,
                   "text": f"Local {role} stage {item_id}", "item_fingerprint": fingerprint(item)}
@@ -579,6 +590,10 @@ class Job:
         for ident, verified in self.verified.items():
             if self.assignments[verified["assignment"]]["item_fingerprint"] != fingerprint(self.spec.items[ident]):
                 raise ValueError(f"Reopen verified item {ident} before changing its definition")
+        for outcome in self.spec.outcomes.values():
+            review = outcome.stages["review"]
+            if review in self.verified:
+                self.verified_artifact(review, self.verified[review].get("artifact"))
         return {"checklist": {"checked": sum(checked for _, _, checked in tasks), "total": len(tasks)},
                 "items": len(self.spec.items)}
 

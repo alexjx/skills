@@ -80,7 +80,7 @@ def init(args, job_file):
         raise ValueError("The job manifest, plan, and state files must have distinct paths")
     runtime = Runtime(config, config_path)
     leader, _ = runtime.verify_route(args.terminal, args.terminal)
-    workspace = Path(leader["foreground"]["cwd"]).resolve()
+    workspace = runtime.client.live_directory(leader, args.terminal)
     if not workspace.is_relative_to(project):
         raise ValueError("The orchestrator's live workspace is outside the project")
     task_dir = team_worktree.prepare_task_dir(project, ident)

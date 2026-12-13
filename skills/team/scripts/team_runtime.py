@@ -250,7 +250,7 @@ class Runtime:
 
     def _server_directory(self, record):
         ident = record["address"]
-        directory = self.client.live_directory(record, ident)
+        directory = self.client.live_directory(record, ident, server=True)
         if self.cfg.cwd_prefix is not None:
             self._check_scope(directory)
         else:
@@ -266,7 +266,8 @@ class Runtime:
         if record["state"] == "finished":
             return {"terminal": ident, "state": "finished", "ready": False, "exit_code": record.get("exit_code")}
         foreground = record.get("foreground")
-        if not isinstance(foreground, dict) or foreground.get("cwd") is None:
+        if ((not isinstance(foreground, dict) or foreground.get("cwd") is None)
+                and (self.cfg.cwd_prefix is None or not record.get("cwd"))):
             return {"terminal": ident, "state": "starting", "ready": False}
         self._server_directory(record)
         starting = {"terminal": ident, "state": "starting", "ready": False}

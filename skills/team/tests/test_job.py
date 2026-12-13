@@ -43,6 +43,7 @@ Prime the cache, update and read the new value. Delete and expect a miss.
         self.runtime = Mock()
         terminal = {"foreground": {"cwd": str(self.project)}, "status": {"state": "idle"}}
         self.runtime.verify_route.return_value = (terminal, terminal)
+        self.runtime.client.live_directory.return_value = self.project
         self.runtime.server_status.return_value = {"ready": True}
         self.runtime.send.return_value = {"turn": 4}
         self.runtime.members.return_value = {ident: AgentObservation("idle") for ident in ("t1", "t2", "t3")}
@@ -281,6 +282,22 @@ class JobTests(JobFixture):
 
 
 class OutcomeTests(JobFixture):
+    def test_init_and_start_with_missing_orchestrator_foreground(self):
+        path = self.project / "new.json"
+        args = SimpleNamespace(id="new", orchestrator="lead", project=self.project,
+                               plan=self.plan, terminal="t1", watchdog_config=None)
+        core = {"core": {"id": "test-core"}}
+        lead = {"address": "t1", "state": "live", "cwd": str(self.project), "foreground": None}
+        with patch("team_job.discover_core", return_value="test-core"), \
+                patch("team_runtime.HC.call", side_effect=[core, lead, core, lead]):
+            init(args, path)
+            manifest = json.loads(path.read_text())
+            self.assertEqual(manifest["slots"]["lead"]["workspace"], str(self.project))
+            manifest.update(designer="lead", reviewer="lead")
+            manifest["slots"]["coder"] = self.manifest["slots"]["coder"]
+            path.write_text(json.dumps(manifest))
+            self.assertTrue(Job(path).start()["guides"])
+
     def test_dispatch_restarts_missing_server_but_respects_manual_pause(self):
         job = self.load()
         self.runtime.server_status.return_value = {"state": "stopped", "ready": False}

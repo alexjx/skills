@@ -50,6 +50,35 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(call.call_args.args[0], ["send", "--json", "--if", "idle", "t2", "Implement"])
         self.assertEqual(call.call_args.kwargs, {"caller": "t1"})
 
+    def test_project_fallback_excludes_workers_and_outside_directories(self):
+        lead = terminal("t1", self.project, foreground=None)
+        worker = terminal("t2", self.project)
+        core = {"core": {"id": "core-1"}}
+        with patch.object(self.runtime.client, "call", side_effect=[core, worker, lead, {"turn": 1}]):
+            self.assertEqual(self.runtime.send("t2", "t1", "Report"), {"turn": 1})
+        for source, target in [
+            (lead, {**worker, "foreground": None}),
+            ({**lead, "cwd": str(self.root)}, worker),
+            ({**lead, "foreground": {"cwd": str(self.root)}}, worker),
+            ({**lead, "foreground": {"cwd": "relative"}}, worker),
+        ]:
+            with self.subTest(source=source, target=target), \
+                    patch.object(self.runtime.client, "call", side_effect=[core, source, target]):
+                with self.assertRaises(DeliveryNotAttempted):
+                    self.runtime.send("t1", "t2", "Implement")
+
+    def test_server_and_orchestrator_can_monitor_without_foreground(self):
+        server = terminal("t9", self.project, foreground=None, argv=["--job-file", "job.json"])
+        lead = terminal("t1", self.project, foreground={"cwd": None})
+        state = {"terminal": "t9", "outcome": "monitoring", "ready": True}
+        with patch("team_runtime.load_state", return_value=state), \
+                patch.object(self.runtime, "members", return_value={"t1": AgentObservation("idle")}):
+            self.assertTrue(self.runtime._server_status(server)["ready"])
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t9"}), \
+                patch.object(self.runtime.client, "call", side_effect=[
+                    {"core": {"id": "core-1"}}, server, lead, {"turn": 1}]):
+            self.assertEqual(self.runtime.client.send("Reminder"), {"turn": 1})
+
     def test_send_rejects_wrong_scope_wrong_core_and_busy_assignment_before_typing(self):
         core = {"core": {"id": "core-1"}}
         source = terminal("t1", self.project)

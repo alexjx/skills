@@ -483,13 +483,22 @@ class HC:
             raise ValueError("Unsupported hc terminal list")
         return data["terminals"]
 
-    @staticmethod
-    def live_directory(terminal, expected_id):
+    def live_directory(self, terminal, expected_id, *, server=False):
         if (not isinstance(terminal, dict) or terminal.get("address") != expected_id
                 or terminal.get("state") != "live"):
             raise RuntimeError(f"Unable to verify live hc terminal {expected_id}")
         foreground = terminal.get("foreground")
         cwd = foreground.get("cwd") if isinstance(foreground, dict) else None
+        # Herdr's top-level cwd is the launch directory. It can corroborate
+        # the project scope for the orchestrator or server, never a worker checkout.
+        project = self.cfg.cwd_prefix
+        if (cwd is None and (foreground is None or isinstance(foreground, dict))
+                and project is not None and (server or expected_id == self.cfg.orchestrator)):
+            launch = terminal.get("cwd")
+            if isinstance(launch, str) and Path(launch).is_absolute():
+                if not Path(launch).resolve().is_relative_to(project):
+                    raise RuntimeError(f"Launch directory for {expected_id} is outside the job scope")
+                return project
         if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             raise RuntimeError(f"Current working directory unavailable for {expected_id}")
         return Path(cwd).resolve()
@@ -526,7 +535,7 @@ class HC:
         if not TERMINAL_ID.fullmatch(self_id):
             raise RuntimeError("Unable to verify local Team Server terminal ID")
         sender = self.call(["get", "--json", self_id])
-        sender_cwd = self.live_directory(sender, self_id)
+        sender_cwd = self.live_directory(sender, self_id, server=True)
         recipient = self.cfg.orchestrator
         target = self.call(["get", "--json", recipient])
         target_cwd = self.live_directory(target, recipient)

@@ -560,6 +560,50 @@ class HC:
         return [*condition, recipient]
 
 
+def work_blocked(job):
+    """An explicit stage block silences steering only if it stops all remaining work."""
+    if not job.blocked or job.active() or job.state.get("revisions"):
+        return False
+    # In a DAG, any unfinished branch independent of the blockers has a runnable root.
+    return not any(ident not in job.verified and ident not in job.blocked
+                   and all(dep in job.verified for dep in item.depends_on)
+                   for ident, item in job.spec.items.items())
+
+
+def queue_hint(job_file, snapshot):
+    """Return reminder text, available work and a job-wide stage block."""
+    if not job_file:
+        return "", False, False
+    from team_job import Job
+    try:
+        job = Job(job_file)
+        if work_blocked(job):
+            return "", False, True
+        if snapshot.get(job.spec.config.orchestrator, AgentObservation(None)).status not in QUIET_STATES:
+            return "", False, False
+        rows = job.queue(snapshot)
+    except (ValueError, OSError, LookupError, TypeError, AttributeError):
+        # A partial manifest must not disable the existing inactivity monitor.
+        return "Check job lint before dispatch.", False, False
+    if not rows:
+        return "", False, False
+    actions = []
+    for record in job.active():
+        if record.get("report"):
+            actions.append(f"Reconcile report for {record['item']}.")
+            break
+    for row in rows:
+        if row["eligible"]:
+            actions.append(f"Dispatch {row['item']} to an eligible worker such as {row['eligible'][0]}.")
+            break
+    if actions:
+        return " ".join(actions), True, False
+    for row in rows:
+        if row["reason"] != "Integrated":
+            return f"Check {row['item']} ({row['state']}). Run job queue list for details.", False, False
+    return "All queue entries are integrated. Check remaining acceptance and cleanup.", False, False
+
+
 class Engine:
     def __init__(self, cfg, terminal=None):
         self.cfg = cfg
@@ -581,6 +625,7 @@ class Engine:
     def save(self):
         if self.state["outcome"] != "monitoring" and "ready" in self.state:
             self.state["ready"] = False
+            self.state["steering"] = self.state["outcome"]
         atomic_json(self.cfg.state, self.state)
 
     def finish_if_decided(self):
@@ -597,7 +642,7 @@ class Engine:
             emit(outcome.capitalize(), self.cfg.run_id)
         return outcome
 
-    def step(self, snapshot, now, send):
+    def step(self, snapshot, now, send, *, hint="", actionable=False, blocked=False):
         if outcome := self.finish_if_decided():
             return outcome
         orchestrator_status = snapshot.get(self.cfg.orchestrator)
@@ -606,11 +651,21 @@ class Engine:
             self.save()
             emit("Stopped", f"Orchestrator {self.cfg.orchestrator} exited before a job decision")
             return "orchestrator_finished"
+        if self.state.get("terminal"):
+            steering = "blocked" if blocked else "enabled"
+            if self.state.get("steering") != steering:
+                self.state["steering"] = steering
+                self.idle_gate.reset()
+                self.working_gate.reset()
+                self.save()
+            if blocked:
+                return "monitoring"
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
         resumed = self.state["pending"] and orchestrator_status in {"working", "changed"}
-        budget_reset = self.state["idle_attempts"] and "working" in snapshot.values()
+        budget_reset = self.state["idle_attempts"] and (
+            orchestrator_status == "working" or (not actionable and "working" in snapshot.values()))
         if budget_reset:
             self.state["idle_attempts"] = 0
         if resumed:
@@ -619,7 +674,9 @@ class Engine:
             self.save()
         if resumed:
             emit("Activity", f"Orchestrator {self.cfg.orchestrator} resumed after the idle reminder")
-        ready = self.idle_gate.observe(snapshot, now)
+        # A busy teammate does not prevent the lead from using other idle capacity.
+        idle_snapshot = {self.cfg.orchestrator: orchestrator_status} if actionable else snapshot
+        ready = self.idle_gate.observe(idle_snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
         if self.notify_worker_errors(snapshot, send):
             return "sent"
@@ -662,6 +719,8 @@ class Engine:
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
                 "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
                 "and record the decision. See Wait for messages in the team skill.")
+        if hint:
+            body = hint + "\n\n" + body
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         previous = self.state.copy()
         previous_cooldown = self.cooldown_until
@@ -747,6 +806,9 @@ class Engine:
                    f"From: {role}-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', role)} | {role}\n"
                    f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
         summary = f"{subject} to {self.cfg.orchestrator} (#{number})"
+        # A block can arrive during a slow snapshot or working-history check.
+        if self.state.get("terminal") and read_decision(self.cfg):
+            raise DeliveryNotAttempted("Steering stopped by the job decision")
         emit("Sending", summary)
         result = send(message, **delivery)
         if not isinstance(result, dict) or type(result.get("turn")) is not int:
@@ -787,10 +849,10 @@ def run(cfg, job_file=None):
         signal.signal(sig, request_stop)
     owner = "Team Server" if job_file else "watchdog"
     with instance_lock(cfg.state, owner=owner), display(job_file):
-        return serve(cfg, self_id, stop, persistent=job_file is not None)
+        return serve(cfg, self_id, stop, persistent=job_file is not None, job_file=job_file)
 
 
-def serve(cfg, self_id, stop, *, persistent):
+def serve(cfg, self_id, stop, *, persistent, job_file=None):
     """One server may supervise several active periods separated by pauses."""
     engine = Engine(cfg, self_id if persistent else None)
     engine.save()
@@ -834,7 +896,9 @@ def serve(cfg, self_id, stop, *, persistent):
                         log_agents(snapshot, last_snapshot, cfg.orchestrator)
                         last_snapshot = snapshot
                     statuses = {ident: agent.status for ident, agent in snapshot.items()}
-                    engine.step(statuses, time.monotonic(), engine.client.send)
+                    hint, actionable, blocked = queue_hint(job_file, snapshot)
+                    engine.step(statuses, time.monotonic(), engine.client.send,
+                                hint=hint, actionable=actionable, blocked=blocked)
                     if persistent and engine.state["outcome"] == "monitoring" and not engine.state["ready"]:
                         engine.state["ready"] = True
                         engine.save()
@@ -850,7 +914,8 @@ def serve(cfg, self_id, stop, *, persistent):
                     emit("Error", str(exc))
                 next_poll = time.monotonic() + cfg.poll_seconds
                 if engine.state["outcome"] == "monitoring":
-                    present("update", last_snapshot or {}, "monitoring")
+                    status = "steering blocked" if engine.state.get("steering") == "blocked" else "monitoring"
+                    present("update", last_snapshot or {}, status)
 
         outcome = engine.state["outcome"]
         if outcome != "monitoring":

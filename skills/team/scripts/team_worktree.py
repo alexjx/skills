@@ -58,6 +58,8 @@ def check_removal(job, worker, path):
         if record["worker"] != worker:
             continue
         item = record["item"]
+        if item in job.spec.withdrawn_items:
+            continue
         if item not in job.verified or any(
                 item in outcome.stages.values() and outcome.stages["integration"] not in job.verified
                 for outcome in job.spec.outcomes.values()):

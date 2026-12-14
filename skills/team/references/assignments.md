@@ -2,11 +2,11 @@
 
 ## Staff the roles
 
-Create [temporary worktrees](job-schema.md#task-directory-and-worktrees) before launching workers.
+Discover the [authorized worker templates](workers.md) with `job templates`. Use `job worker add` for new capacity. It creates a [managed worktree](job-schema.md#task-directory-and-worktrees) unless you supply an existing workspace.
 
-Record each designated slot's model, provider, client, workspace, write scope, launch command and reset permission in the plan. The orchestrator runs in the current terminal and shares its model with any roles it covers. Verify that session first. If it cannot meet the agreed model choice, arrange the correct session before initialization.
+Record each designated slot's model, provider, client, workspace, template and reset permission in the plan. The orchestrator runs in the current terminal and shares its model with any roles it covers. Verify that session first. If it cannot meet the agreed model choice, arrange the correct session before initialization.
 
-Use `hc ls --json` to identify existing panels. Use `job bind <slot> <terminal>` for an approved existing panel, or `job launch <slot>` with [per-slot model arguments](job-schema.md#model-selection). Verify the active provider and model from client status or startup output on launch, binding, reset and resume. Include the observation in context evidence. If unclear or mismatched, reconcile before dispatch. Never silently downgrade review or switch local work to a hosted provider.
+Use `hc ls --json` to identify existing panels. Use `job bind <slot> <terminal>` for an approved existing panel, or `job launch <slot>` with [a selected template](job-schema.md#model-selection). Verify the active provider and model from client status or startup output on launch, binding, reset and resume. Include the observation in context evidence. If unclear or mismatched, reconcile before dispatch. Never silently downgrade review or switch local work to a hosted provider.
 
 For a new small model, start with one bounded outcome before scaling out. Confirm the client can open and reply to assignments, edit in its worktree and run checks. If context overflows or the worker stalls, narrow the delivered blueprint, supply a concrete example or split at a testable boundary. If the same failure recurs, preserve the checkpoint and use the agreed reassignment path.
 
@@ -27,20 +27,29 @@ Inspect the ready prompt with `hc read --lines 0 <terminal>`. Record it with `jo
 
 ## Design questions and revisions
 
-Read the worker's `BLOCKED` report and checkpoint. If the approved blueprint already answers the question, record the exact reference and resolve the assignment as `retry`. If the designer needs to decide, resolve the coding assignment as `blocked` and preserve its session and worktree. Reconcile any other active dependents before reopening the design item.
+Read the worker's `BLOCKED` report and checkpoint. If the approved blueprint answers the question, record the reference and resolve the coding assignment as `retry`. If a user changes the design or the designer must revise a contract, immediately register that intent from the orchestrator terminal.
 
-The designer identifies affected contracts, components and checks. Share the decision with affected workers and the reviewer, who determines which briefs and candidates need reassessment. Record agreement and checkpoints in the plan. For a change limited to some outcomes, add a new design item, reopen only their approval stages before changing the design references, then run `job scaffold`. For a shared revision affecting all outcomes, reopen the original design after reconciling active dependents. This clears all linked dependent verifications. Have the same designer revise it and [verify it again](#prepare-and-dispatch). Reopen blocked items when ready. Reconfirm unaffected evidence with its owner and reapprove affected briefs before redispatch. Include the changed blueprint sections and checkpoint in the assignment context and resume the original worker.
+```sh
+job design revise design --reason "User changed the invalidation contract"
+```
+
+The first `design` is the command and the second is the design ID. By default the script persists a suspension for the design and its transitive dependents, then requests interruption of affected workers. Use `--drain` only to let current turns finish. Either way, preserve the checkpoints. The old design cannot authorize further dispatches, first opens or verification while suspended. Independent tasks may continue.
+
+1. Inspect each pending assignment and terminal. A requested interruption can be unconfirmed. For `still_working` or `unknown`, verify the actual client state before reassigning anything. Explain any unresolved interruption to the user.
+2. Preserve reports and revisions. Resolve obsolete assignments as `retry` with evidence, adding `--recovered` only for an inspected checkpoint without a delivered report. Do not mark obsolete work verified.
+3. Run `job reopen <design-id> --evidence '<changed requirements and checkpoints>'` after reconciling affected assignments. This invalidates downstream verification, records the revision and restores design work. Sync the checklist and review affected user acceptance checks.
+4. Have the designer update the blueprint. Verify and record the new snapshot, revise [queue entries](queue.md) as necessary, and get fresh brief approval before resuming affected implementation. Check whether earlier candidate changes can be reused.
 
 ## Review and integrate
 
 1. Locate the reported revision in the worker workspace, compare its changed paths with the approved scope, check for uncommitted work and inspect the test evidence. Resolve the coding stage only when the candidate is reproducible. This unlocks [independent review](roles/reviewer.md#review-the-result). Use the same immutable revision ID for the candidate and its approval.
-2. For requested changes, resolve any active review or integration assignment as `retry`, then reopen the verified coding item and mark affected unlinked checklist rows pending. Put the prior candidate, actionable findings, and checks in the implementation context and send them to the original coding worker in the same session and worktree. Review the revised candidate.
+2. For requested changes, resolve any active review or integration assignment as `retry`, then reopen the verified coding item and mark affected unlinked checklist rows pending. Put the prior candidate, actionable findings, and checks in the implementation context and prefer the original worker when available. For a replacement, give the new worker the exact checkpoint, prior evidence and workspace context. Review the revised candidate.
 3. The same reviewer [integrates and verifies](roles/reviewer.md#integrate-the-approved-candidate) the approved revision. Run only essential integration checks after focused unit tests. Record source and integrated revisions, results and any deferred exhaustive feature checks with their owner and next verification phase. If integration requires a candidate change, repeat rework and review.
 4. As orchestrator, trace each acceptance check to the integrated changes and actual results. Inspect the reviewer's independent evidence and reproduce high-risk or disputed behavior in the integrated workspace. Reopen the affected stage for gaps or contradictions. When also reviewing, reuse your own checks where they still apply.
 
 ## Close a worker
 
-A report ends a worker's turn. Keep the coding session and worktree available through verified integration and keep the designer available for design revisions. Use `job worker <slot>` to check terminal ownership and recorded assignments.
+A report ends a worker's turn. Keep the coding session and worktree available through verified integration and keep the designer available for design revisions. Use `job worker show <slot>` to check terminal ownership and recorded assignments.
 
 When the role's final handoff is verified and the session is idle, done, or exited, reconcile the assignment and run `job release <slot>`. For a terminal launched by this job, run `hc kill <terminal>` if it is live, then `hc rm <terminal>` once it has exited. A pre-existing terminal returns to its owner after release.
 

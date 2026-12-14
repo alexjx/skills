@@ -10,25 +10,30 @@ Confirm `ready: true` before dispatch. Tell the user the returned terminal ID an
 
 ## Inspect the job
 
-From a separate console in the same Herdr session, run `job server attach` or `hc attach <terminal>`. Use Up/Down to select an agent or outcome, Tab to switch sections, Enter to inspect and Page Up/Down to scroll. Esc returns to the overview. Detach with `Ctrl+\`.
+From another console in the same Herdr session, run `job server attach` or `hc attach <terminal>`. The worker roster stays above the scrolling queue. Use Tab to change sections, Up/Down to select, Page Up/Down for a page and Home/End for the first or last row. Each section keeps its own selection through refreshes. Enter opens the selected worker or task. Esc returns to the overview. Detach with `Ctrl+\`.
 
-The overview hides integrated outcomes and verified legacy items by default. Press `f` to show or hide finished work. Progress always counts the full job. Reopened work reappears automatically, and all agents stay visible.
+The queue shows reports first, then work in progress, ready tasks, blockers, suspensions, waiting tasks and verified candidates. Within each state, tasks keep queue order. Inspect a task for its scope, dependencies, readiness reason and assignment evidence. A ready task may still need an available worker. Use `job status --full` to check eligibility.
 
-Agent rows show the local time Herdr reported the current state under `SINCE` and its duration under `ELAPSED`. Durations tick every second. State changes appear at the next monitoring poll. A dash means no usable timestamp is available. Narrow terminals prioritize elapsed time. Paused dashboards retain the ledger and do not poll agents.
+- Press `/` to filter tasks as you type. Search matches the task ID, context, action and acceptance criteria. Enter applies the search and Esc clears it.
+- Press `f` to show or hide integrated outcomes and verified legacy items. Verified candidates awaiting review or integration stay visible. Progress always counts the full queue, even during search. Reopened or suspended work reappears automatically.
+- The roster shows the worker template or role, current state and active assignment. `SINCE` shows the local time Herdr reported the state. `ELAPSED` ticks every second. A dash indicates unavailable data. Narrow terminals prioritize elapsed time. Monitoring refreshes agent states at each poll. Paused dashboards retain the ledger without polling agents.
+- In the reader, `]` and `[` jump between assignments, newest first. Press `r` for raw messages with protocol headers, setup instructions and reply commands. Use `job message <id>` for saved messages.
 
-The inspector shows the newest assignment first, with decisions, reports and the saved brief above older session events. Press `]` for the next section and `[` for the previous one. Press `r` to switch between the reader and raw messages, including protocol headers, setup instructions and reply commands. Use `job status --full` for dispatch eligibility and `job message <id>` for saved messages.
+## Steering state
+
+Use `job server status` to distinguish the live dashboard from reminder delivery. `steering` shows whether the monitor can send reminders. When every unfinished branch depends on an explicitly blocked stage and no assignments or design revisions remain to reconcile, the server keeps observing the roster and suppresses all three reminder types. It displays `steering blocked` and automatically rechecks after a stage reopens or independent work appears. One blocked task leaves other branches running.
 
 ## Stop on completion or a human blocker
 
 - After verified integration, [release workers](assignments.md#close-a-worker) and [remove managed worktrees](job-schema.md#task-directory-and-worktrees). Verify every requirement, sync linked rows and check off verified unlinked rows. Run `job complete --evidence 'verified revision and checks'`. The server checks the decision against the plan hash, stops monitoring and releases the orchestrator label.
 - Run `job block --evidence 'specific human input needed'` when only human input can advance the job. Preserve ownership and worktrees. Once `job server status` shows `blocked` and the blocker is resolved, run `job server clear-block`, then `job server start`.
-- `job server stop` pauses monitoring without recording a decision. Completion, blocking and pausing all leave the dashboard available. Use `job server shutdown` to exit the process. Starting a completed or blocked job's server again opens it for inspection without dispatching reminders.
+- `job server stop` pauses monitoring without recording a decision. Completion, blocking and pausing all leave the dashboard available. Keep the dashboard open during normal pauses, blockers and completion. Reserve `job server shutdown` for an explicit exit or recovery. Starting a completed or blocked job's server again opens it for inspection without dispatching reminders.
 
 ## Behavior and recovery
 
-- **`TEAM_SERVER_RECONCILE`** follows team inactivity. Use `job status --full` to account for each worker, including exited workers. Check reports, checkpoints and artifacts. Use targeted `hc read` for missing delivery evidence.
+- **`TEAM_SERVER_RECONCILE`** follows team inactivity. An idle orchestrator can also get a reminder while other workers are busy if a report needs reconciliation or a ready task has eligible capacity. Use `job status --full` to account for each worker, including exited workers. Check reports, checkpoints and artifacts. Use targeted `hc read` for missing delivery evidence.
 - **`TEAM_SERVER_ORCHESTRATOR_WORKING`** follows continuous working status. Reconcile idle workers first, dispatch eligible work and yield when progress depends on a report. Recent Herdr messages can defer this reminder.
-- **`TEAM_SERVER_WORKER_ERROR`** runs independently of the timers. Inspect the reported terminal and follow [worker recovery](assignments.md#close-a-worker).
+- **`TEAM_SERVER_WORKER_ERROR`** runs independently of the timers while steering is enabled. Inspect the reported terminal and follow [worker recovery](assignments.md#close-a-worker).
 
 A finished orchestrator or expired monitoring interval leaves the job incomplete. Set timings in the generated server config before launch. Keep the configuration and state while the core and orchestrator terminal match. If either changes, preserve the old ledger and reconcile outstanding work before initializing a fresh run at a new manifest path. Carry verified artifacts forward as inputs.
 

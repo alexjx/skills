@@ -69,12 +69,13 @@ class Slot:
     launch: list[str] | None
     reset: str | None
     write_scope: str
+    template: str | None = None
 
     @classmethod
     def parse(cls, value, slot_id, project):
         label = f"slot {slot_id}"
         raw = object_fields(value, label, required={"role", "workspace"},
-                            optional={"launch", "reset", "write_scope"})
+                            optional={"launch", "reset", "write_scope", "template"})
         role = read_role(raw["role"], f"{label} role")
         workspace = absolute_path(raw["workspace"], f"{label} workspace")
         if not workspace.is_relative_to(project):
@@ -94,7 +95,10 @@ class Slot:
         write_scope = raw.get("write_scope", "")
         if not isinstance(write_scope, str) or "\0" in write_scope:
             raise ValueError(f"{label} write_scope must be a string")
-        return cls(role, workspace, launch, reset, write_scope.strip())
+        template = token(raw["template"], "worker template") if "template" in raw else None
+        if template and launch:
+            raise ValueError(f"{label} cannot specify both template and launch")
+        return cls(role, workspace, launch, reset, write_scope.strip(), template)
 
 
 @dataclass(frozen=True)
@@ -145,7 +149,8 @@ def unique_object(pairs):
 @dataclass(frozen=True)
 class Outcome:
     design: str
-    worker: str
+    worker: str | None
+    write_scope: str
     sections: tuple[str, ...]
     stages: dict[str, str]
 
@@ -161,19 +166,24 @@ def expand_outcomes(raw, items, slots):
     for name, value in raw.items():
         token(name, "outcome ID")
         label = f"outcome {name}"
-        object_fields(value, label, required={"design", "worker", "context", "action", "done_when"},
-                      optional={"inputs", "skills", "sections", "depends_on", "integration_group"})
+        object_fields(value, label, required={"design", "context", "action", "done_when"},
+                      optional={"worker", "write_scope", "inputs", "skills", "sections", "depends_on", "integration_group"})
         design = token(value["design"], "design")
-        worker = token(value["worker"], "worker")
+        worker = token(value["worker"], "worker") if "worker" in value else None
         if design not in items or items[design].role != "designer":
             raise ValueError(f"{label} needs a declared design")
-        if worker not in slots or slots[worker].role != "coder":
+        if worker and (worker not in slots or slots[worker].role != "coder"):
             raise ValueError(f"{label} needs a coding worker")
+        scope = value.get("write_scope", slots[worker].write_scope if worker else "")
+        if isinstance(scope, list):
+            scope = ", ".join(nonempty(path, "scope path") for path in scope)
+        if not worker or scope:
+            scope = nonempty(scope, f"{label} write_scope").strip()
         group = token(value.get("integration_group", name), "integration group")
         sections = tuple(nonempty(section, "heading") for section in read_list(value.get("sections", []), "sections"))
         stages = {"design": design, "brief_approval": name + ".approve", "implementation": name,
                   "review": name + ".review", "integration": group + ".integrate"}
-        outcomes[name] = Outcome(design, worker, sections, stages)
+        outcomes[name] = Outcome(design, worker, scope, sections, stages)
         groups.setdefault(stages["integration"], []).append(name)
 
     def add(ident, definition):
@@ -200,6 +210,7 @@ def expand_outcomes(raw, items, slots):
             context=f"Candidate for {name}", action="Review the exact candidate against the plan and design.",
             done_when="Report the approved candidate revision and checks or request changes."))
     for ident, names in groups.items():
+        names.sort()
         add(ident, dict(role="reviewer", writes=True,
             depends_on=[outcomes[name].stages["review"] for name in names],
             context="Approved outcomes: " + ", ".join(names),
@@ -223,6 +234,9 @@ class JobSpec:
     designer: str | None = None
     reviewer: str | None = None
     outcomes: dict[str, Outcome] = field(default_factory=dict)
+    templates: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    withdrawn: dict[str, str] = field(default_factory=dict)
+    withdrawn_items: frozenset[str] = frozenset()
 
     def owner(self, ident):
         if ident in self.outcomes:
@@ -247,16 +261,20 @@ class JobSpec:
     def require_staffing(self):
         if self.version < STAFFING_VERSION:
             return
-        if not self.designer or not self.reviewer or not any(slot.role == "coder" for slot in self.slots.values()):
-            raise ValueError("Record the user-designated designer, reviewer, and coding worker slots before starting")
+        if not self.designer or not self.reviewer:
+            raise ValueError("Record the user-designated designer and reviewer before starting")
 
     @classmethod
     def load(cls, path: Path) -> JobSpec:
-        raw = object_fields(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object),
+        return cls.parse(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object))
+
+    @classmethod
+    def parse(cls, raw) -> JobSpec:
+        raw = object_fields(raw,
                             "job manifest", required={"job_id", "project", "plan",
                                                       "orchestrator", "slots", "items"},
                             optional={"server_config", "watchdog_config", "max_parallel", "version",
-                                      "designer", "reviewer", "outcomes"})
+                                      "designer", "reviewer", "outcomes", "templates", "withdrawn"})
         version = raw.get("version", 1)
         if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION}:
             raise ValueError("Unknown job manifest version")
@@ -282,6 +300,15 @@ class JobSpec:
                  for ident, value in raw["slots"].items()}
         if {ident for ident, slot in slots.items() if slot.role == "orchestrator"} != {orchestrator}:
             raise ValueError("The manifest must name exactly one orchestrator slot")
+        templates = {}
+        for role, names in object_fields(raw.get("templates", {}), "templates", required=set(),
+                                         optional={"coder", "designer", "reviewer"}).items():
+            templates[role] = tuple(token(name, "template") for name in read_list(names, "template list"))
+        for name, slot in slots.items():
+            if slot.template and slot.template not in templates.get(slot.role, ()):
+                raise ValueError(f"Template {slot.template} is not authorized for {slot.role}")
+            if slot.role in templates and slot.launch:
+                raise ValueError(f"Use an approved template for {name}")
         owners = {}
         for role in ("designer", "reviewer"):
             if role in raw:
@@ -292,10 +319,29 @@ class JobSpec:
         items = {token(ident, "item ID"): Item.parse(value, ident) for ident, value in raw["items"].items()}
 
         outcomes = {}
+        withdrawn = raw.get("withdrawn", {})
+        if not isinstance(withdrawn, dict):
+            raise ValueError("withdrawn must map outcome IDs to reasons")
+        removed = set()
         if version >= OUTCOME_VERSION:
             if any(slot.role in {"planner", "integrator"} for slot in slots.values()):
                 raise ValueError("Use orchestrator, designer, coder and reviewer slots")
-            outcomes = expand_outcomes(raw.get("outcomes"), items, slots)
+            definitions = raw.get("outcomes")
+            if not isinstance(definitions, dict):
+                raise ValueError("outcomes must be an object keyed by ID")
+            for name, reason in withdrawn.items():
+                token(name, "withdrawn outcome")
+                nonempty(reason, "withdrawal reason")
+                if name not in definitions or not isinstance(definitions[name], dict):
+                    raise ValueError(f"Unknown withdrawn outcome {name}")
+                group = token(definitions[name].get("integration_group", name), "integration group")
+                removed.update((name, name + ".approve", name + ".review", group + ".integrate"))
+            outcomes = expand_outcomes({k: v for k, v in definitions.items() if k not in withdrawn}, items, slots)
+            # A shared integration can still be active. Other archived IDs retain their history.
+            shared = {outcome.stages["integration"] for outcome in outcomes.values()}
+            removed.difference_update(shared)
+            if reused := removed.intersection(items):
+                raise ValueError(f"Reserved withdrawn stage IDs: {sorted(reused)}")
         elif "outcomes" in raw:
             raise ValueError("Outcomes require a version 4 job")
         for ident, item in items.items():
@@ -317,4 +363,5 @@ class JobSpec:
         if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
             raise ValueError("max_parallel must be a positive integer")
         return cls(job_id, project, plan, watchdog_config, config, orchestrator, slots, items,
-                   max_parallel, version, owners.get("designer"), owners.get("reviewer"), outcomes)
+                   max_parallel, version, owners.get("designer"), owners.get("reviewer"), outcomes,
+                   templates, withdrawn, frozenset(removed))

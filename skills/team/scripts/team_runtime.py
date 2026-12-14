@@ -166,7 +166,57 @@ class Runtime:
             raise RuntimeError(f"Worker {terminal} must be idle or done before resetting")
         self.client.call(["keys", "--json", terminal, *command, "enter"], caller=sender)
 
-    def launch_worker(self, sender, name, cwd, argv, role) -> str:
+    def templates(self):
+        """Expose the catalog without copying provider command lines into the job."""
+        result = self.client.call(["templates", "--json"])
+        if not isinstance(result, dict) or not isinstance(result.get("templates"), list):
+            raise ValueError("Unsupported hc templates response")
+        catalog = {}
+        for row in result["templates"]:
+            name = row.get("name") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not name or name in catalog:
+                raise ValueError("Missing or duplicate Herdr template name")
+            catalog[name] = row.get("description") or ""
+        return catalog
+
+    def interrupt_worker(self, sender, terminal, workspace):
+        """Stop a turn. An interruption never resolves an assignment."""
+        self._worker_id(terminal)
+        _, target = self.verify_route(sender, terminal)
+        self._check_label_owner(target, require_label=True)
+        if self.client.live_directory(target, terminal) != workspace:
+            raise ValueError(f"Worker {terminal} is outside its assigned workspace")
+        if terminal_status(target) in QUIET_STATES:
+            return "already quiet"
+        if not terminal_status(target) and not target.get("stop"):
+            # Herdr falls back to Ctrl+C on an unrecognized client, which may exit it.
+            return "unknown"
+        result = self.client.call(["interrupt", "--json", terminal], caller=sender)
+        outcome = result.get("outcome") if isinstance(result, dict) else None
+        if outcome not in ("stopped", "exited", "still_working", "unknown"):
+            raise RuntimeError(f"Unconfirmed interruption of {terminal}. Inspect the terminal")
+        return outcome
+
+    def retire_worker(self, sender, terminal, workspace):
+        """Only end a quiet process started by this job. Leave bound sessions alone."""
+        self._worker_id(terminal)
+        if terminal in self.cfg.agents:
+            raise RuntimeError(f"Cannot retire required agent {terminal}")
+        target = self.terminal(terminal)
+        if target["state"] == "finished":
+            return
+        labels = self._check_label_owner(target, require_label=True)
+        directory = self.client.live_directory(target, terminal)
+        self._check_scope(directory, self.client.live_directory(self.terminal(sender), sender))
+        if directory != workspace or terminal_status(target) not in QUIET_STATES:
+            raise RuntimeError(f"Worker {terminal} must be idle or done in {workspace} before release")
+        if LAUNCH_LABEL in labels and target.get("parent") == sender:
+            result = self.client.call(["kill", "--json", terminal], caller=sender)
+            if (not isinstance(result, dict) or result.get("address") != terminal
+                    or result.get("state") != "finished"):
+                raise RuntimeError(f"Could not confirm exit of {terminal}")
+
+    def launch_worker(self, sender, name, cwd, argv, role, *, template=None) -> str:
         if not isinstance(name, str) or not TERMINAL_NAME.fullmatch(name):
             raise ValueError("Worker name must contain 1–32 lowercase letters, digits, hyphens, or underscores")
         if (not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(arg, str) for arg in argv)
@@ -188,6 +238,7 @@ class Runtime:
                 continue
             labels = self._check_label_owner(record, require_label=True)
             if (record.get("parent") != sender or launch_directory(record) != directory
+                    or (template and record.get("template") != template)
                     or labels.get(LAUNCH_LABEL) != launch_id or labels.get(ROLE_LABEL) != role):
                 raise RuntimeError(f"Worker name {name} already belongs to terminal {ident}")
             self._check_scope(parent_cwd, self.client.live_directory(record, ident))
@@ -196,6 +247,8 @@ class Runtime:
         result = self.client.call(["run", "--bg", "--json", "--parent", sender, "--cwd", str(directory),
                                    "--name", name, "--label", self.cfg.label, "--label", role_label,
                                    "--label", f"{LAUNCH_LABEL}={launch_id}", "--", *argv], caller=sender)
+        if template and (not isinstance(result, dict) or result.get("template") != template):
+            raise RuntimeError(f"Herdr did not confirm template {template}. Inspect terminal {name} before retrying")
         return self._launch_address(result)
 
     @staticmethod
@@ -291,8 +344,11 @@ class Runtime:
                 return starting
         members = self.members()
         missing = [agent for agent in self.cfg.agents if members[agent].status in {None, "missing", "finished"}]
-        return {"terminal": ident, "state": "starting" if missing else "ready", "ready": not missing,
-                "unavailable_agents": missing}
+        result = {"terminal": ident, "state": "starting" if missing else "ready", "ready": not missing,
+                  "unavailable_agents": missing}
+        if "--job-file" in record["argv"] and state.get("steering") == "blocked":
+            result["steering"] = "blocked"
+        return result
 
     def server_status(self) -> dict:
         return self._server_status(self._server_record())

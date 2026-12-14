@@ -14,13 +14,13 @@ Create the Markdown plan in the project. Keep job files outside worker write sco
 job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md --orchestrator lead --terminal t58
 ```
 
-Set the owners and slots in the generated manifest, then run `job start`. After planning, add designs and outcomes. Rerun `job start` if you add local design readings. Run `job scaffold` to append missing stage checklist links, then `job lint`. Repeat after adding outcomes. Preserve user acceptance checks as separate plan rows.
+At setup, declare role owners, approved [templates](workers.md), designs and initial implementation briefs in the manifest. Run `job start`, then `job scaffold` to append missing stage checklist links and `job lint` to validate. Rerun `job start` if you add local design readings. Use the [queue commands](queue.md) for subsequent tasks backed by verified blueprints. Preserve user acceptance checks as separate plan rows.
 
 ## Task directory and worktrees
 
 `job init` creates `.agents/tasks/<job-id>/` under the project. Keep the manifest there as `job.json`, durable evidence and blueprints in `artifacts/`, and temporary logs, fixtures and test output in `tmp/`. Use slot subdirectories for concurrent scratch work. Leave permanent tests and fixtures in the implementation. The CLI does not delete artifacts or scratch files.
 
-Use the job CLI for each new temporary Git worktree. Set the slot workspace to the absolute task directory plus `worktrees/<slot>` before creation. From the orchestrator terminal, create it before binding or launching the worker. For example, to keep commits on a new branch starting at the agreed base, run
+For new workers, `job worker add` prepares a managed worktree by default. For a slot already declared in the manifest, use the job CLI for each new temporary Git worktree. Set the slot workspace to the absolute task directory plus `worktrees/<slot>` before creation. From the orchestrator terminal, create it before binding or launching the worker. For example, to keep commits on a new branch starting at the agreed base, run
 
 ```sh
 job worktree create coder-1 --base 4bd7121 --branch job-42-cache
@@ -39,18 +39,16 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
   "designer": "lead",
   "reviewer": "check",
   "max_parallel": 2,
+  "templates": {
+    "coder": ["local-coder", "hosted-coder"],
+    "reviewer": ["review-agent"]
+  },
   "slots": {
     "lead": {"role": "orchestrator", "workspace": "/project"},
     "check": {
       "role": "reviewer", "workspace": "/project/.agents/tasks/job-42/worktrees/check",
-      "launch": ["codex", "--no-daemon", "--model", "LARGE_MODEL"],
+      "template": "review-agent",
       "write_scope": "Integration branch and tests"
-    },
-    "coder-1": {
-      "role": "coder", "workspace": "/project/.agents/tasks/job-42/worktrees/coder-1",
-      "launch": ["codex", "--no-daemon", "--oss", "--local-provider", "ollama", "--model", "SMALL_LOCAL_MODEL"],
-      "reset": "/new",
-      "write_scope": "src/cache and its tests"
     }
   },
   "items": {
@@ -63,7 +61,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
   },
   "outcomes": {
     "cache": {
-      "design": "design", "worker": "coder-1", "sections": ["Storage"],
+      "design": "design", "write_scope": ["src/cache", "tests/cache"], "sections": ["Storage"],
       "context": "Start at 4bd7121. Follow the Cache requirements.",
       "action": "Wire invalidation into update and delete paths and test both.",
       "done_when": "Reads after update return new values and reads after deletion miss. Report revision and checks."
@@ -72,7 +70,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
 }
 ```
 
-Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Bind existing terminals or supply approved `launch` arrays. Keep concurrent writers in separate worktrees within the project. Set `max_parallel` for delegated assignments.
+Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a named worker retain that constraint until their briefs are replaced. Keep concurrent writers in separate worktrees within the project. Set `max_parallel` for delegated assignments.
 
 Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required readings. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
@@ -82,9 +80,7 @@ Use `depends_on` on outcomes for other outcomes that must be integrated first. G
 
 ## Model selection
 
-Replace the example model IDs with available models and use a client executable that supports the shown arguments. The example assumes a running Ollama service with a tool-capable model installed. For a cheap hosted coder use `["codex", "--no-daemon", "--model", "SMALL_HOSTED_MODEL"]`. A separate designer can use the reviewer's launch pattern with its own large model.
-
-Herdr passes each launch array as arguments. Binding an existing terminal does not change its model. A local inference endpoint alone cannot act as a worker. Use an interactive coding client that can run the supplied job commands and access the project. Keep credentials out of launch arguments and job files.
+Replace example template names with approved entries from `job templates`. Herdr owns the executable, provider and model configuration. See [worker selection and replacement](workers.md). Keep credentials out of the job and plan. Use an interactive coding client that can run the supplied job commands and access the project.
 
 ## Stages
 

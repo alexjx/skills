@@ -120,6 +120,28 @@ class Job:
     def save(self):
         atomic_json(state_path(self.path), self.state)
 
+    def update_manifest(self, edit):
+        """Validate a proposed mutation under the job CLI lock before publishing it."""
+        require_terminal(self.spec.config.orchestrator)
+        if read_decision(self.spec.config):
+            raise ValueError("Cannot edit a completed or blocked job")
+        raw = json.loads(self.path.read_text())
+        edit(raw)
+        previous = self.spec
+        self.spec = JobSpec.parse(raw)
+        try:
+            self.lint(allow_empty=True)
+            if self.spec.items.keys() - previous.items.keys():
+                self.scaffold(dry_run=True)
+            atomic_json(self.path, raw)
+        except Exception:
+            self.spec = previous
+            raise
+
+    def queue(self, snapshot):
+        from team_queue import queue
+        return queue(self, snapshot)
+
     def orchestrator_guides(self):
         self.spec.require_staffing()
         paths = []
@@ -147,6 +169,8 @@ class Job:
             raise ValueError("This saved assignment uses its original instructions")
         if "resolution" in record or record["delivery"] == "rejected":
             raise ValueError(f"Assignment {assignment_id} is closed or was not delivered")
+        if reason := self.suspended(record["item"]):
+            raise ValueError(reason)
         recipient = parse_message(record["text"]).recipient
         require_terminal(recipient.terminal)
         self.lint()
@@ -219,7 +243,11 @@ class Job:
             raise ValueError(f"Terminal {terminal} is already assigned to a different slot")
         if name in self.terminals and self.terminals[name] != terminal:
             raise ValueError(f"Release the current terminal for {name} before binding a replacement")
-        self.verify_workspace(name, terminal)
+        if name in self.state.get("retired", {}):
+            raise ValueError("Cannot bind a retired worker")
+        target = self.verify_workspace(name, terminal)
+        if slot.role in self.spec.templates and (not slot.template or target.get("template") != slot.template):
+            raise ValueError("Bind a terminal launched with the approved slot template")
         self.runtime.label_worker(self.spec.config.orchestrator, terminal, slot.role)
         self.terminals[name] = terminal
         self.worker_event(name, "bound", terminal)
@@ -227,18 +255,26 @@ class Job:
 
     def launch(self, name):
         slot = self.free_slot(name)
-        if name in self.terminals or not slot.launch:
+        if name in self.state.get("retired", {}):
+            raise ValueError("Cannot launch a retired worker")
+        if name in self.terminals or not (slot.launch or slot.template):
             raise ValueError(f"{name} needs an unbound slot with an approved launch command")
         if not slot.workspace.is_dir():
             raise ValueError(f"Workspace for {name} does not exist")
+        if slot.template:
+            from team_workers import launch_template
+            terminal = launch_template(self, name, slot.template)
+        else:
+            terminal = self.launch_command(name, slot)
+        self.terminals[name] = terminal
+        self.worker_event(name, "launched", terminal, template=slot.template)
+        return {"worker": name, "terminal": terminal}
+
+    def launch_command(self, name, slot):
         stem = re.sub(r"[^a-z0-9_-]", "-", name.lower())[:22]
         suffix = hashlib.sha256(f"{self.spec.config.run_id}/{name}".encode()).hexdigest()[:8]
-        terminal = self.runtime.launch_worker(self.spec.config.orchestrator,
-                                              f"{stem}-{suffix}", slot.workspace,
-                                              slot.launch, slot.role)
-        self.terminals[name] = terminal
-        self.worker_event(name, "launched", terminal)
-        return {"worker": name, "terminal": terminal}
+        return self.runtime.launch_worker(self.spec.config.orchestrator, f"{stem}-{suffix}",
+                                          slot.workspace, slot.launch, slot.role)
 
     def release(self, name):
         self.free_slot(name)
@@ -276,9 +312,13 @@ class Job:
         self.runtime.reset_worker(self.spec.config.orchestrator, self.terminals[name], slot.reset)
         return self.contexts[name]
 
-    def eligibility(self, item_id, worker):
+    def eligibility(self, item_id, worker, *, active=None):
         item = self.spec.items[item_id]
         slot = self.spec.slots[worker]
+        if reason := self.suspended(item_id):
+            return reason
+        if worker in self.state.get("draining", {}) or worker in self.state.get("retired", {}):
+            return "worker is draining or retired"
         if item.role != slot.role:
             return "role mismatch"
         owner = self.spec.owner(item_id)
@@ -299,9 +339,10 @@ class Job:
         context = self.contexts.get(worker)
         if not context or context.get("reset_pending") or context.get("item") not in {None, item_id}:
             return "worker context needs verification"
-        if item.writes and not slot.write_scope:
+        if item.writes and not self.write_scope(item_id, slot):
             return "worker needs a recorded write scope"
-        active = self.active()
+        if active is None:
+            active = self.active()
         if self.spec.max_parallel is not None and len(active) >= self.spec.max_parallel:
             return "job concurrency limit reached"
         for record in active:
@@ -331,10 +372,14 @@ class Job:
                 return name, outcome
         return None, None
 
+    def write_scope(self, item_id, slot):
+        outcome = self.spec.outcomes.get(item_id)
+        return outcome.write_scope if outcome else slot.write_scope
+
     def brief(self, name):
         item = self.spec.items[name]
         worker = self.spec.outcomes[name].worker
-        return {"worker": worker, "scope": self.spec.slots[worker].write_scope,
+        return {**({"worker": worker} if worker else {}), "scope": self.spec.outcomes[name].write_scope,
                 "context": item.context, "action": item.action, "done_when": item.done_when,
                 "inputs": list(map(str, item.inputs)), "skills": list(map(str, item.skills)),
                 "sections": self.spec.outcomes[name].sections}
@@ -378,7 +423,7 @@ class Job:
                 context += "\nReopened: " + reason
         action = item.action
         if item.writes:
-            action += "\nWrite scope: " + slot.write_scope
+            action += "\nWrite scope: " + self.write_scope(item_id, slot)
         blueprints = self.blueprints(item_id)
         blueprint_paths = {Path(blueprint["path"]) for blueprint in blueprints}
         guides = load_guides(item.role, [path for path in item.skills if path not in blueprint_paths])
@@ -457,6 +502,8 @@ class Job:
                 raise ValueError(f"Worker already reported for {ident}")
             self.require_orchestrator_guides()
             self.lint()
+            if reason := self.suspended(record["item"]):
+                raise ValueError(reason)
             self.require_running()
             self.require_quiet(record["worker"])
         return self.deliver(record, quiet=assignment)
@@ -483,6 +530,8 @@ class Job:
         item_id = record["item"]
         blueprint = None
         if decision == "verified":
+            if reason := self.suspended(item_id):
+                raise ValueError(reason)
             if record.get("started") is False:
                 raise ValueError(f"The worker must open assignment {ident} before it can be verified")
             self.lint()
@@ -507,7 +556,7 @@ class Job:
         if resolution["decision"] == "verified" and self.spec.outcomes:
             # Dependency readiness only. Dispatch checks live worker availability.
             result["unlocked"] = [ident for ident, item in self.spec.items.items()
-                                  if item_id in item.depends_on and ident not in self.blocked
+                                  if item_id in item.depends_on and ident not in self.blocked and not self.suspended(ident)
                                   and all(dep in self.verified for dep in item.depends_on)]
         return result
 
@@ -532,6 +581,8 @@ class Job:
     def record_local(self, item_id, artifact, evidence, role):
         self.require_orchestrator_guides()
         item = self.spec.items[item_id]
+        if reason := self.suspended(item_id):
+            raise ValueError(reason)
         if item.role != role or not self.spec.local(item):
             raise ValueError(f"Only the orchestrator designated as {role} can record this local stage")
         self.lint()
@@ -565,27 +616,71 @@ class Job:
             return "Reconcile active writers before local integration"
         return None
 
+    def affected(self, item_id):
+        self.spec.items[item_id]
+        dependents = {}
+        for ident, item in self.spec.items.items():
+            for dep in item.depends_on:
+                dependents.setdefault(dep, []).append(ident)
+        affected, todo = {item_id}, [item_id]
+        while todo:
+            for child in dependents.get(todo.pop(), ()):
+                if child not in affected:
+                    affected.add(child)
+                    todo.append(child)
+        return affected
+
+    def suspended(self, item_id):
+        for design, revision in self.state.get("revisions", {}).items():
+            if item_id in revision["affected"]:
+                return f"Design {design} suspended: {revision['reason']}"
+        return None
+
+    def revise_design(self, design, reason, *, drain=False):
+        """Persist the dispatch/acceptance barrier before contacting any worker."""
+        from team_workers import interrupt
+        self.require_orchestrator_guides()
+        if read_decision(self.spec.config) or self.spec.items[design].role != "designer":
+            raise ValueError("Select a design in an open job")
+        affected = self.affected(design)
+        revision = {"reason": nonempty(reason, "revision reason"), "affected": sorted(affected),
+                    "mode": "drain" if drain else "interrupt"}
+        self.state.setdefault("revisions", {})[design] = revision
+        self.save()
+        pending = {}
+        for ident, record in self.assignments.items():
+            if record["item"] not in affected or "resolution" in record:
+                continue
+            worker = record["worker"]
+            outcome = "reconcile report" if record.get("report") else "draining"
+            if not drain and not record.get("report"):
+                try:
+                    outcome = interrupt(self, worker)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    outcome = f"Interruption unconfirmed: {exc}"
+            pending[ident] = {"worker": worker, "status": outcome}
+        return {**revision, "pending": pending, "next": f"Reconcile checkpoints as retry, then reopen {design}"}
+
     def reopen(self, item_id, evidence):
         self.spec.items[item_id]
         evidence = nonempty(evidence, "reopening evidence")
-        affected = {item_id}
-        while True:
-            dependents = {ident for ident, item in self.spec.items.items() if affected.intersection(item.depends_on)}
-            if dependents <= affected:
-                break
-            affected.update(dependents)
+        affected = self.affected(item_id)
+        if item_id in self.state.get("revisions", {}):
+            self.require_orchestrator_guides()
         if any(record["item"] in affected for record in self.active()):
             raise ValueError("Resolve active assignments for affected items first")
         for ident in affected:
             self.verified.pop(ident, None)
+        if revision := self.state.get("revisions", {}).pop(item_id, None):
+            self.state.setdefault("revision_history", []).append({"design": item_id, **revision, "evidence": evidence})
         self.blocked.pop(item_id, None)
         self.state.setdefault("reopened", {})[item_id] = evidence
         self.save()
         return {"reopened": sorted(affected), "evidence": evidence}
 
-    def lint(self):
+    def lint(self, *, allow_empty=False):
         team_worktree.check_slots(self)
-        _, tasks, _ = self.plan_checklist()
+        _, tasks, _ = self.plan_checklist(allow_empty=allow_empty)
         if len(set(self.terminals.values())) != len(self.terminals):
             raise ValueError("A terminal is bound to more than one slot")
         for worker in self.terminals:
@@ -601,6 +696,8 @@ class Job:
                     or message.sender != self.endpoint(self.spec.orchestrator)):
                 raise ValueError(f"Manifest changed the scope of active assignment {message.message_id}")
         for ident, verified in self.verified.items():
+            if ident in self.spec.withdrawn_items:
+                continue
             if self.assignments[verified["assignment"]]["item_fingerprint"] != fingerprint(self.spec.items[ident]):
                 raise ValueError(f"Reopen verified item {ident} before changing its definition")
         for outcome in self.spec.outcomes.values():
@@ -610,7 +707,7 @@ class Job:
         return {"checklist": {"checked": sum(checked for _, _, checked in tasks), "total": len(tasks)},
                 "items": len(self.spec.items)}
 
-    def scaffold(self):
+    def scaffold(self, *, dry_run=False):
         self.require_orchestrator_guides()
         if not self.spec.outcomes:
             raise ValueError("Declare at least one outcome before scaffolding")
@@ -623,7 +720,8 @@ class Job:
             updated = text + newline + newline.join(rows) + newline
             if len(list(checklist_entries(updated))) != len(list(checklist_entries(text))) + len(rows):
                 raise ValueError("Close any Markdown fence before adding checklist entries")
-            atomic_text(self.spec.plan, updated, mode=stat.S_IMODE(self.spec.plan.stat().st_mode))
+            if not dry_run:
+                atomic_text(self.spec.plan, updated, mode=stat.S_IMODE(self.spec.plan.stat().st_mode))
         return {"added": missing}
 
     def plan_checklist(self, *, allow_empty=False):
@@ -636,7 +734,7 @@ class Job:
         for index, column, checked in tasks:
             if match := CHECKLIST_LINK.search(lines[index]):
                 item = match[1]
-                if item not in self.spec.items or item in links:
+                if (item not in self.spec.items and item not in self.spec.withdrawn_items) or item in links:
                     raise ValueError(f"Unknown or repeated checklist link {item}")
                 links[item] = (index, column, checked)
         return lines, tasks, links
@@ -645,6 +743,11 @@ class Job:
         lines, _, links = self.plan_checklist()
         changed = []
         for item, (index, column, checked) in links.items():
+            if item in self.spec.withdrawn_items:
+                # Preserve the original row as a note, outside the live checklist.
+                lines[index] = "Withdrawn — " + lines[index]
+                changed.append(item)
+                continue
             verified = item in self.verified
             if verified != checked:
                 line = lines[index]
@@ -658,7 +761,11 @@ class Job:
         summary = self.lint()
         observations = self.runtime.members()
         ready, waiting, local = {}, {}, []
+        active = self.active()
         for ident, item in self.spec.items.items():
+            if reason := self.suspended(ident):
+                waiting[ident] = {"revision": reason}
+                continue
             if ident in self.verified or ident in self.blocked:
                 continue
             if self.spec.local(item):
@@ -669,7 +776,7 @@ class Job:
                 continue
             candidates = [worker for worker, slot in self.spec.slots.items() if slot.role == item.role]
             for worker in candidates:
-                reason = self.eligibility(ident, worker)
+                reason = self.eligibility(ident, worker, active=active)
                 observation = observations.get(self.terminals.get(worker))
                 if not reason and (not observation or observation.status not in QUIET_STATES):
                     reason = "worker must be idle or done"
@@ -684,11 +791,14 @@ class Job:
             if resolution := record.get("resolution"):
                 ident = record["item"]
                 stalled[ident] = 0 if resolution["progress"] else stalled.get(ident, 0) + 1
-        return {**summary, "ready": ready, "local": local, "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
+        return {**summary, "revisions": self.state.get("revisions", {}), "ready": ready, "local": local,
+                "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
                 "workers": {name: {"terminal": terminal, "context": self.contexts.get(name),
                                    "status": observations[terminal].status if terminal in observations else "untracked"}
                             for name, terminal in self.terminals.items()},
-                "unbound_slots": sorted(self.spec.slots.keys() - self.terminals.keys()),
+                "unbound_slots": sorted(self.spec.slots.keys() - self.terminals.keys()
+                                        - self.state.get("retired", {}).keys()),
+                "draining": self.state.get("draining", {}), "retired": list(self.state.get("retired", {})),
                 "unrecorded_members": sorted(observations.keys() - set(self.terminals.values())),
                 "active": self.active_status(),
                 "stalled": {ident: count for ident, count in stalled.items() if count >= 2 and ident not in self.verified},
@@ -704,6 +814,9 @@ class Job:
         stages = {}
         for name, outcome in self.spec.outcomes.items():
             for stage, ident in outcome.stages.items():
+                if self.suspended(ident):
+                    stages[name] = [stage, "suspended"]
+                    break
                 if ident in self.verified:
                     continue
                 if ident in self.blocked:
@@ -734,6 +847,8 @@ class Job:
                     switches[ident] = worker
                     break
         return {"progress": progress, **({"outcomes": stages} if stages else {}),
+                **({"revisions": status["revisions"]} if status.get("revisions") else {}),
+                **({"draining": status["draining"]} if status.get("draining") else {}),
                 **({"check_context": switches} if switches else {}),
                 "ready": status["ready"], "local": status["local"], "active": status["active"],
                 "blocked": list(self.blocked), "stalled": status["stalled"],
@@ -755,11 +870,17 @@ class Job:
         return result
 
     def decide(self, outcome, evidence):
+        require_terminal(self.spec.config.orchestrator)
+        previous = read_decision(self.spec.config)
+        if previous and previous != outcome:
+            raise ValueError(f"Job already {previous}. Clear a human blocker before proceeding")
         if outcome == "complete":
             self.require_orchestrator_guides()
             self.lint()
             if self.spec.version >= OUTCOME_VERSION and not self.spec.outcomes:
                 raise ValueError("Verify at least one implementation outcome")
+            if self.state.get("revisions"):
+                raise ValueError("Resolve pending design revisions before completion")
             if (not self.spec.items or self.active() or self.blocked
                     or self.spec.items.keys() - self.verified.keys()):
                 raise ValueError("Verify all job items and resolve active assignments before completion")
@@ -772,6 +893,17 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--job-file", required=True, type=Path)
     commands = cli.add_subparsers(dest="command", required=True)
+
+    import team_queue
+    import team_workers
+    team_queue.register(commands)
+    team_workers.register(commands)
+    revise = commands.add_parser("design").add_subparsers(dest="action", required=True).add_parser("revise")
+    revise.add_argument("design")
+    revise.add_argument("--reason", required=True)
+    mode = revise.add_mutually_exclusive_group()
+    mode.add_argument("--interrupt", action="store_true", help="Interrupt affected workers (default)")
+    mode.add_argument("--drain", action="store_true", help="Let workers finish without accepting obsolete work")
 
     setup = commands.add_parser("init", help="Create a job manifest and Team Server config")
     setup.add_argument("--id", required=True)
@@ -804,8 +936,7 @@ def parser():
     bind.add_argument("worker")
     bind.add_argument("terminal")
     worker_commands = {"launch": "Launch an approved worker slot", "release": "Release a reconciled worker slot",
-                       "reset": "Send an approved context reset", "context": "Record verified worker context",
-                       "worker": "Show worker context, assignments, and history"}
+                       "reset": "Send an approved context reset", "context": "Record verified worker context"}
     for action, help_text in worker_commands.items():
         sub = commands.add_parser(action, help=help_text)
         sub.add_argument("worker")
@@ -852,6 +983,14 @@ def parser():
 
 def execute(job, args):
     match args.command:
+        case "queue":
+            import team_queue
+            return team_queue.execute(job, args)
+        case "templates" | "worker" | "roster":
+            import team_workers
+            return team_workers.execute(job, args)
+        case "design":
+            return job.revise_design(args.design, args.reason, drain=args.drain)
         case "lint":
             return job.lint()
         case "status":
@@ -868,13 +1007,19 @@ def execute(job, args):
             require_terminal(job.spec.config.orchestrator)
             return team_worktree.manage(job, args.action, args.worker, args.base, args.branch)
         case "server" | "watchdog":
+            if args.action not in {"status", "attach"}:
+                require_terminal(job.spec.config.orchestrator)
             if args.action == "clear-block":
                 clear_block(job.spec.config)
                 return {"decision": "cleared"}
             operation = {"start": job.start_server, "status": job.runtime.server_status,
                          "attach": job.runtime.server_status, "stop": job.runtime.pause_server,
                          "shutdown": job.runtime.shutdown_server}[args.action]
-            return operation()
+            result = operation()
+            if args.action == "status":
+                result["steering"] = read_decision(job.spec.config) or result.get("steering") or (
+                    "enabled" if result["ready"] else result["state"])
+            return result
         case "bind":
             return job.bind(args.worker, args.terminal)
         case "launch":
@@ -885,8 +1030,6 @@ def execute(job, args):
             return job.mark_context(args.worker, args.item, args.evidence)
         case "reset":
             return job.reset(args.worker, args.evidence)
-        case "worker":
-            return job.worker_history(args.worker)
         case "dispatch":
             return job.dispatch(args.item, args.to)
         case "start":

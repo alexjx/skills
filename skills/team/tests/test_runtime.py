@@ -151,6 +151,57 @@ class RuntimeTests(unittest.TestCase):
                 command = call.call_args.args[0]
                 self.assertEqual(command[command.index("--") + 1:], argv)
 
+    def test_template_catalog_hides_command_and_checks_launch_confirmation(self):
+        row = {"name": "fixture", "description": "Fixture worker", "command": "do not copy"}
+        with patch.object(self.runtime.client, "call", return_value={"templates": [row]}) as call:
+            self.assertEqual(self.runtime.templates(), {"fixture": "Fixture worker"})
+            call.assert_called_once_with(["templates", "--json"])
+            call.return_value = {"templates": [row, row]}
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                self.runtime.templates()
+        with patch.object(self.runtime, "terminal", return_value=terminal("t1", self.project)), \
+                patch.object(self.runtime.client, "list_terminals", return_value=[]), \
+                patch.object(self.runtime.client, "call", return_value={"address": "t2"}) as call:
+            args = "t1", "extra", self.project, ["fixture"], "coder"
+            with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                self.runtime.launch_worker(*args, template="fixture")
+            call.return_value = {"address": "t2", "template": "fixture"}
+            self.assertEqual(self.runtime.launch_worker(*args, template="fixture"), "t2")
+            self.assertEqual(call.call_args.args[0][-2:], ["--", "fixture"])
+
+    def test_interrupt_validates_worker_and_reports_unconfirmed_stop(self):
+        target = terminal("t2", self.project, status={"state": "working"})
+        with patch.object(self.runtime, "verify_route", return_value=({}, target)), \
+                patch.object(self.runtime.client, "call", return_value={"outcome": "unknown"}) as call:
+            with self.assertRaisesRegex(RuntimeError, "does not belong"):
+                self.runtime.interrupt_worker("t1", "t2", self.project)
+            target["labels"]["watchdog-job"] = "run-1"
+            with self.assertRaisesRegex(ValueError, "outside"):
+                self.runtime.interrupt_worker("t1", "t2", self.root)
+            call.assert_not_called()
+            self.assertEqual(self.runtime.interrupt_worker("t1", "t2", self.project), "unknown")
+            call.assert_called_once_with(["interrupt", "--json", "t2"], caller="t1")
+            target["status"] = "idle"
+            self.assertEqual(self.runtime.interrupt_worker("t1", "t2", self.project), "already quiet")
+            target["status"] = None
+            self.assertEqual(self.runtime.interrupt_worker("t1", "t2", self.project), "unknown")
+            self.assertEqual(call.call_count, 1)
+
+    def test_retire_preserves_bound_terminals_and_refuses_busy_workers(self):
+        target = terminal("t2", self.project, labels={"watchdog-job": "run-1"}, parent="t1")
+        terminals = {"t1": terminal("t1", self.project), "t2": target}
+        with patch.object(self.runtime, "terminal", side_effect=terminals.__getitem__), \
+                patch.object(self.runtime.client, "call", return_value={"address": "t2", "state": "finished"}) as call:
+            self.runtime.retire_worker("t1", "t2", self.project)
+            target["labels"][LAUNCH_LABEL] = "launched"
+            target["status"] = "working"
+            with self.assertRaisesRegex(RuntimeError, "idle or done"):
+                self.runtime.retire_worker("t1", "t2", self.project)
+            call.assert_not_called()
+            target["status"] = "done"
+            self.runtime.retire_worker("t1", "t2", self.project)
+            call.assert_called_once_with(["kill", "--json", "t2"], caller="t1")
+
     def test_named_worker_recovers_matching_launch_without_starting_second_process(self):
         parent = terminal("t1", self.project)
         with patch.object(self.runtime, "terminal", return_value=parent), \

@@ -390,7 +390,7 @@ class OutcomeTests(JobFixture):
         outcomes["api"] = dict(outcomes["implement"], action="API")
         outcomes["docs"] = dict(outcomes["api"], integration_group="docs", depends_on=["api", "implement"])
         job = self.load()
-        self.assertEqual(job.spec.items["batch.integrate"].depends_on, ("implement.review", "api.review"))
+        self.assertEqual(job.spec.items["batch.integrate"].depends_on, ("api.review", "implement.review"))
         self.assertEqual(job.spec.items["docs"].depends_on.count("batch.integrate"), 1)
         outcomes["api"]["depends_on"] = ["implement"]
         with self.assertRaisesRegex(ValueError, "cycle"):

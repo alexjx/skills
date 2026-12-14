@@ -1,0 +1,191 @@
+"""Project the implementation queue from the job and edit it under the job command lock."""
+import json
+from pathlib import Path
+
+from team_job_spec import OUTCOME_VERSION, nonempty, read_list, token, unique_object
+from team_protocol import scoped_blueprint, validate_blueprint
+from team_server import QUIET_STATES
+
+
+ORDER = ("reported", "working", "ready", "blocked", "suspended", "waiting", "verified")
+
+
+def saved_assignment(job, item):
+    return job.assignments.get(job.verified.get(item, {}).get("assignment"), {})
+
+
+def assignment_state(record):
+    report = record.get("report")
+    delivery = (report or record)["delivery"]
+    if delivery not in {"sent", "observed"}:
+        kind = "report" if report else "assignment"
+        return "working", f"Reconcile {kind} delivery: {delivery}"
+    if report:
+        return "reported", "Awaiting verification"
+    return "working", "In progress" if record.get("started") else "Awaiting start"
+
+
+def waiting_for(job, name, outcome):
+    if "blueprint" not in saved_assignment(job, outcome.design):
+        return f"Awaiting verified blueprint {outcome.design}"
+    approval = outcome.stages["brief_approval"]
+    if approval not in job.verified:
+        return f"Awaiting brief approval {approval}"
+    item = job.spec.items[name]
+    if missing := [dep for dep in item.depends_on if dep not in job.verified]:
+        return "Awaiting " + ", ".join(missing)
+    inputs = [str(path) for path in item.inputs if not path.exists()]
+    inputs.extend(str(path) for path in item.skills if not path.is_file())
+    if inputs:
+        return "Missing inputs: " + ", ".join(inputs)
+    return None
+
+
+def queue(job, snapshot):
+    """Keep task readiness independent of worker capacity. Never poll Herdr here."""
+    active = job.active()
+    assignments = {record["item"]: record for record in active}
+    available = [name for name, slot in job.spec.slots.items()
+                 if slot.role == "coder" and (obs := snapshot.get(job.terminals.get(name)))
+                 and obs.status in QUIET_STATES]
+    rows = []
+    for name, outcome in job.spec.outcomes.items():
+        stages = outcome.stages
+        record = assignments.get(name)
+        worker = record["worker"] if record else None
+        eligible = []
+        if reason := job.suspended(name):
+            state = "suspended"
+        elif name in job.verified:
+            state = "verified"
+            worker = saved_assignment(job, name).get("worker")
+            reason = "Integrated"
+            for label in ("review", "integration"):
+                stage = stages[label]
+                if stage not in job.verified:
+                    reason = f"Blocked at {stage}: {job.blocked[stage]}" if stage in job.blocked else f"Awaiting {stage}"
+                    break
+        elif record:
+            state, reason = assignment_state(record)
+        elif blocked := next((i for i in (name, outcome.design, stages["brief_approval"]) if i in job.blocked), None):
+            state, reason = "blocked", f"{blocked}: {job.blocked[blocked]}"
+        elif reason := waiting_for(job, name, outcome):
+            state = "waiting"
+        else:
+            eligible = [slot for slot in available if not job.eligibility(name, slot, active=active)]
+            state = "ready"
+            reason = "Ready to dispatch" if eligible else "Awaiting an eligible worker"
+        rows.append({"item": name, "state": state, "worker": worker, "reason": reason, "eligible": eligible})
+    # Stable ordering preserves explicit priorities within each actionable group.
+    return sorted(rows, key=lambda row: ORDER.index(row["state"]))
+
+
+def register(commands):
+    cli = commands.add_parser("queue", help="Inspect and maintain the implementation queue")
+    actions = cli.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="List all current tasks, including verified candidates")
+    add = actions.add_parser("add", help="Append a prepared implementation brief")
+    add.add_argument("--file", type=Path, required=True)
+    update = actions.add_parser("update", help="Replace a brief before approval")
+    update.add_argument("item")
+    update.add_argument("--file", type=Path, required=True)
+    move = actions.add_parser("move", help="Change priority without changing dependencies")
+    move.add_argument("item")
+    move.add_argument("--before", required=True)
+    remove = actions.add_parser("remove", help="Withdraw a task and retain its history")
+    remove.add_argument("item")
+    remove.add_argument("--reason", required=True)
+
+
+def read_brief(job, path, item=None):
+    brief = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(brief, dict):
+        raise ValueError("Expected a JSON implementation brief")
+    name = token(brief.pop("id", item), "queue item ID")
+    if item is not None and name != item:
+        raise ValueError("A queue update cannot rename a task")
+    if "worker" in brief:
+        raise ValueError("Choose the worker at dispatch")
+    design = token(brief.get("design"), "design")
+    snapshot = saved_assignment(job, design).get("blueprint")
+    if not snapshot or job.suspended(design):
+        raise ValueError(f"Verify blueprint {design} before queuing {name}")
+    group = token(brief.get("integration_group", name), "integration group")
+    if reason := job.suspended(group + ".integrate"):
+        raise ValueError(reason)
+    for dep in read_list(brief.get("depends_on", []), "depends_on"):
+        dependency = job.spec.outcomes.get(token(dep, "dependency"))
+        if dependency and (reason := job.suspended(dependency.stages["integration"])):
+            raise ValueError(reason)
+    sections = [nonempty(s, "heading") for s in read_list(brief.get("sections", []), "sections")]
+    validate_blueprint(scoped_blueprint(snapshot, sections))
+    return name, brief
+
+
+def check_change(job, name, action):
+    if name not in job.spec.outcomes:
+        raise ValueError(f"Unknown queue item {name}")
+    stages = job.spec.outcomes[name].stages
+    if reason := job.suspended(stages["integration"]):
+        raise ValueError(reason)
+    affected = set(stages.values()) - {stages["design"]}
+    if any(record["item"] in affected for record in job.active()):
+        raise ValueError(f"Reconcile active assignments for {name} first")
+    if blocked := sorted(affected & job.blocked.keys()):
+        raise ValueError("Reopen blocked stages first: " + ", ".join(blocked))
+    if action == "remove":
+        affected.discard(stages["brief_approval"])
+    if resolved := sorted(affected & job.verified.keys()):
+        raise ValueError("Reopen verified stages first: " + ", ".join(resolved))
+
+
+def execute(job, args):
+    if job.spec.version < OUTCOME_VERSION:
+        raise ValueError("The implementation queue requires a manifest with outcomes")
+    if args.action == "list":
+        rows = queue(job, job.runtime.members())
+        return {"total": len(rows), "verified": sum(r["state"] == "verified" for r in rows),
+                "queue": rows, "withdrawn": job.spec.withdrawn}
+    job.require_orchestrator_guides()
+    if args.action in {"add", "update"}:
+        name, brief = read_brief(job, args.file, getattr(args, "item", None))
+    else:
+        name = args.item
+    if reason := job.suspended(name):
+        raise ValueError(reason)
+    if args.action == "add":
+        if name in job.spec.outcomes or name in job.spec.withdrawn:
+            raise ValueError(f"Duplicate queue item {name}")
+    elif args.action == "move":
+        if name not in job.spec.outcomes or args.before not in job.spec.outcomes or name == args.before:
+            raise ValueError("Specify two distinct current queue items")
+    else:
+        check_change(job, name, args.action)
+
+    def edit(raw):
+        outcomes = raw["outcomes"]
+        if args.action == "remove":
+            dependents = [key for key in job.spec.outcomes if name in outcomes[key].get("depends_on", [])]
+            if dependents:
+                raise ValueError("Resolve dependent tasks first: " + ", ".join(dependents))
+            raw.setdefault("withdrawn", {})[name] = nonempty(args.reason, "withdrawal reason")
+        elif args.action == "move":
+            moved = outcomes.pop(name)
+            ordered = {}
+            for key, value in outcomes.items():
+                if key == args.before:
+                    ordered[name] = moved
+                ordered[key] = value
+            raw["outcomes"] = ordered
+        else:
+            group = brief.get("integration_group", name)
+            if args.action == "update" and group != outcomes[name].get("integration_group", name):
+                raise ValueError("An update must preserve the integration group")
+            outcomes[name] = brief
+
+    job.update_manifest(edit)
+    if args.action == "add":
+        job.scaffold()
+    if args.action != "move":
+        job.sync_checklist()
+    return {"action": args.action, "item": name, "total": len(job.spec.outcomes)}

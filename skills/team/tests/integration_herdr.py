@@ -265,6 +265,18 @@ def run():
                                  "watchdog outlives its orchestrator to record the incomplete outcome"]}))
 
 
+def expect_screen(target, text):
+    # hc wait --output only observes future writes. Assert what is actually on screen.
+    deadline = time.monotonic() + 10
+    while True:
+        current = hc("read", "--json", "--lines", "0", target)["text"]
+        if text in current:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError((target, text, current))
+        time.sleep(0.1)
+
+
 def run_job_cli(*, combined=False):
     folder = SCRATCH / ("cli-combined" if combined else "cli-separate")
     folder.mkdir()
@@ -293,10 +305,24 @@ def run_job_cli(*, combined=False):
         control.write_text("idle")
         spec["slots"][role] = {"role": role, "workspace": str(workspace), "write_scope": str(workspace),
                                "launch": [sys.executable, str(FIXTURE), str(control), str(workspace / "received")]}
+    if combined:
+        # Discover a provider from Herdr at runtime, without storing its command in the job.
+        templates = config_dir / "templates"
+        templates.mkdir(exist_ok=True)
+        entry = folder / "synthetic-worker"
+        entry.write_text("#!/bin/sh\nexec " + shlex.join(spec["slots"].pop("coder")["launch"]) + "\n")
+        entry.chmod(0o700)
+        spec["templates"] = {"coder": ["test-a", "test-b"]}
+        for name in spec["templates"]["coder"]:
+            (templates / f"{name}.md").write_text(
+                f"---\nname: {name}\ndescription: Synthetic worker\ncommand: {entry}\n---\n")
     spec["items"]["design"] = {"role": "designer", "context": "Design the change", "writes": True,
                                "action": "Return the blueprint", "done_when": "The blueprint is available"}
     spec["outcomes"]["implement"] = {"design": "design", "worker": "coder", "context": "Use the verified blueprint",
                                      "action": "Implement the blueprint", "done_when": "The checks pass"}
+    if combined:
+        spec["outcomes"]["implement"].pop("worker")
+        spec["outcomes"]["implement"]["write_scope"] = ["src", "tests"]
     manifest.write_text(json.dumps(spec))
     guides = [Path(guide["path"]).name for guide in job("start")["guides"]]
     assert guides == (["designer.md", "reviewer.md"] if combined else [])
@@ -323,7 +349,10 @@ def run_job_cli(*, combined=False):
     assert job("server", "stop")["state"] == "stopped"
     assert job("server", "start")["ready"]
     job("block", "--evidence", "Await human input")
-    assert wait_server("blocked")["terminal"] == watcher
+    blocked = wait_server("blocked")
+    assert blocked["terminal"] == watcher and blocked["steering"] == "blocked"
+    assert job("server", "start")["state"] == "blocked"
+    expect_screen(watcher, "blocked")
     if combined:
         assert job("server", "shutdown")["state"] == "finished"
         blocked = job("server", "start")
@@ -332,12 +361,12 @@ def run_job_cli(*, combined=False):
         assert blocked["state"] == "blocked" and hc("get", watcher)["parent"] == lead
     job("server", "clear-block")
     assert job("server", "start")["ready"]
-    hc("wait", watcher, "--output", "AGENTS", "--timeout", "10")
-    hc("wait", watcher, "--output", "ELAPSED", "--timeout", "10")
+    expect_screen(watcher, "AGENTS")
+    expect_screen(watcher, "ELAPSED")
     lead_time = time.strftime("%H:%M:%S", time.localtime(hc("get", lead)["status_ms"] / 1000))
-    hc("wait", watcher, "--output", lead_time, "--timeout", "10")
+    expect_screen(watcher, lead_time)
     hc("keys", watcher, "tab", "enter")
-    hc("wait", watcher, "--output", "Acceptance", "--timeout", "10")
+    expect_screen(watcher, "Acceptance")
     hc("keys", watcher, "esc")
     if combined:
         assert job("server", "shutdown")["state"] == "finished"
@@ -348,7 +377,15 @@ def run_job_cli(*, combined=False):
         assert hc("get", watcher)["parent"] == lead
     workers = {}
     for role in roles:
-        worker = job("launch", role)["terminal"]
+        if combined:
+            assert {t["name"] for t in job("templates")["templates"]} >= {"test-a", "test-b"}
+            old = job("worker", "add", role, "--template", "test-a", "--workspace", str(folder / role))["terminal"]
+            terminals.append(old)
+            wait_state(old, "idle", cwd=folder / role)
+            worker = job("worker", "replace", role, "--template", "test-b")["terminal"]
+            assert worker != old
+        else:
+            worker = job("launch", role)["terminal"]
         workers[role] = worker
         terminals.append(worker)
         wait_state(worker, "idle", cwd=folder / role)
@@ -359,7 +396,7 @@ def run_job_cli(*, combined=False):
         worker = workers[role]
         if role == "reviewer":
             marker += " " + assignment
-        hc("wait", worker, "--output", marker, "--timeout", "10")
+        expect_screen(worker, marker)
         assert assignment.encode() in (folder / role / "received").read_bytes()
         notice = job("message", assignment)["text"]
         assert "Action:" not in notice
@@ -406,14 +443,22 @@ Check that --limit 0 exits with status 2.
         Path(design_reply[-1]).write_text(f"Artifact {blueprint}\n")
         delivered = json.loads(command(design_reply, caller=workers["designer"]))
         assert delivered["message_id"] == f"{design}.report"
-        hc("wait", lead, "--output", "WORKER_OUTCOME_RECEIVED", "--timeout", "10")
+        expect_screen(lead, "WORKER_OUTCOME_RECEIVED")
         assert delivered["message_id"].encode() in lead_received.read_bytes()
         assert json.loads(command(design_reply, caller=workers["designer"]))["turn"] == delivered["turn"]
         job("resolve", design, "verified", "--artifact", str(blueprint), "--evidence", "Verified blueprint contents")
 
+    if combined:
+        extra = folder / "extra.json"
+        extra.write_text(json.dumps(dict(spec["outcomes"]["implement"], id="extra")))
+        assert job("queue", "add", "--file", str(extra))["total"] == 2
+        expect_screen(watcher, "extra")
+        assert job("queue", "remove", "extra", "--reason", "Narrowed scope")["total"] == 1
+        assert job("server", "status")["terminal"] == watcher
     assert "implement" not in job("status")["ready"]
     review("implement.approve", "implement", "Approved the implementation brief")
     assert job("status")["ready"] == {"implement": ["coder"]}
+    assert job("queue", "list")["queue"][0]["eligible"] == ["coder"]
     implementation, opened_code = open_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
     assert opened_code["guides"][1] == {"path": str(blueprint), "text": blueprint.read_text()}
     code_reply = shlex.split(opened_code["assignment"].splitlines()[-1])
@@ -422,24 +467,26 @@ Check that --limit 0 exits with status 2.
     job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
     review("implement.review", "abc123", "Approved exact candidate abc123")
     review("implement.integrate", "def456", "Integrated abc123 at def456 and verified the result")
-    assert set(job("sync-checklist")["updated"]) == {
-        "design", "implement.approve", "implement", "implement.review", "implement.integrate"
-    }
+    expected = {"implement.approve", "implement", "implement.review", "implement.integrate"}
+    if not combined:
+        expected.add("design")
+    assert set(job("sync-checklist")["updated"]) == expected
     assert plan.read_text().count("- [x]") == 5
     for role in workers:
         wait_state(workers[role], "idle")
         job("release", role)
         contexts = 4 if role == "reviewer" else 1
-        assert [event["action"] for event in job("worker", role)["events"]] == (
-            ["launched"] + ["context"] * contexts + ["released"]
+        assert [event["action"] for event in job("worker", "show", role)["events"]] == (
+            (["launched", "draining", "released", "launched", "replaced"] if combined else ["launched"])
+            + ["context"] * contexts + ["released"]
         )
     assert job("status", "--full")["unbound_slots"] == sorted(roles)
     job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
     assert wait_server("complete")["terminal"] == watcher
     assert hc("get", watcher)["state"] == "live"
-    hc("wait", watcher, "--output", "1 hidden", "--timeout", "10")
+    expect_screen(watcher, "1 hidden")
     hc("keys", watcher, "f")
-    hc("wait", watcher, "--output", "hide finished", "--timeout", "10")
+    expect_screen(watcher, "hide finished")
     assert "implement" in hc("read", "--json", "--lines", "0", watcher)["text"]
     assert "watchdog-job" not in hc("get", lead)["labels"]
     assert job("server", "shutdown")["state"] == "finished"

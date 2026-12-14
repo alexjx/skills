@@ -1,6 +1,6 @@
 # Reviewer
 
-The user designates the reviewer, who owns both review and integration. Personally check the brief, review the candidate, integrate the approved revision, and verify the result. Do not delegate review or integration to coding workers. Route requested code fixes through the orchestrator to the original worker, then personally review and integrate the revised candidate.
+The user designates the reviewer, who owns both review and integration. Personally check the brief, review the candidate, integrate the approved revision, and verify the result. Do not delegate review or integration to coding workers. Route requested code fixes through the orchestrator to the original worker or a replacement with the verified checkpoint, then personally review and integrate the revised candidate.
 
 ## Before implementation dispatch
 

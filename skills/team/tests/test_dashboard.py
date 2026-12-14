@@ -6,7 +6,7 @@ import time
 from unittest.mock import patch
 
 from test_job import JobFixture, state_path, AgentObservation
-from team_dashboard import Dashboard, View, details, overview, wrap
+from team_dashboard import Dashboard, View, details, wrap
 
 
 class LegacyDashboardTests(JobFixture):
@@ -25,11 +25,11 @@ class LegacyDashboardTests(JobFixture):
         view = View()
         args = job, {}, "stopped", ""
         frame = view.render(*args, (80, 36), b"\t")
-        self.assertIn("161/164 verified", frame[1])
-        self.assertIn("161 hidden", frame[1])
+        self.assertIn("161/164 verified", "\n".join(frame))
+        self.assertIn("161 hidden", "\n".join(frame))
         for size in [(80, 36), (24, 16)]:
             frame = view.render(*args, size)
-            rows = [line for line in frame if line.endswith("blocked")]
+            rows = [line for line in frame if "blocked" in line]
             self.assertEqual(len(rows), 3)
             self.assertEqual(len({line.index("blocked") for line in rows}), 1)
             self.assertTrue(rows[0].startswith("> "))
@@ -37,17 +37,20 @@ class LegacyDashboardTests(JobFixture):
         self.assertIn(names[0], view.render(*args, (80, 36), b"\r")[1])
         view.render(*args, (80, 36), b"\x1b")
         frame = view.render(*args, (80, 36), b"f")
-        finished = next(line for line in frame if line.endswith("  verified"))
+        finished = next(line for line in frame if "  verified " in line)
         selected = next(line for line in frame if line.startswith("> "))
         self.assertEqual(finished.rindex("verified"), selected.index("blocked"))
 
     def test_only_verified_items_are_hidden(self):
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
-        summary, rows = overview(job, {})
-        self.assertIn("1/2 verified", summary)
-        self.assertEqual([name for group, name, _ in rows if group == "Items"], ["implement"])
-        self.assertIn(("Items", "design", "verified"), overview(job, {}, show_finished=True)[1])
+        view = View()
+        args = job, {}, "monitoring", "", (80, 24)
+        frame = "\n".join(view.render(*args))
+        self.assertIn("1/2 verified", frame)
+        self.assertIn("implement", frame)
+        self.assertNotIn("  design ", frame)
+        self.assertIn("  design ", "\n".join(view.render(*args, b"f")))
 
 
 class DashboardTests(JobFixture):
@@ -82,26 +85,30 @@ class DashboardTests(JobFixture):
             job.start(ident)
             job.report(ident, "Candidate abc ready")
         snap = {"t3": AgentObservation("done")}
-        summary, rows = overview(job, snap)
-        self.assertIn("0/1 integrated", summary)
-        self.assertIn("done", next(label for _, name, label in rows if name == "coder"))
-        self.assertIn("reported", rows[-1][-1])
+        view = View()
+
+        def draw(key=b""):
+            return "\n".join(view.render(job, snap, "monitoring", "", (100, 24), key))
+
+        self.assertIn("0/1 integrated", draw())
+        self.assertIn("done", next(line for line in draw().splitlines() if line.startswith("  coder ")))
+        self.assertIn("reported", draw())
         job.resolve(ident, "verified", "Inspected diff", "abc", False, False)
-        self.assertEqual(overview(job, snap)[1][-1][-1], "review")
+        self.assertIn("verified", draw())
+        self.assertIn("implement.review", draw())
         job.record_local("implement.review", "abc", "Checked rollback", "reviewer")
-        self.assertEqual(overview(job, snap)[1][-1][-1], "integration")
+        self.assertIn("implement.integrate", draw())
         job.record_local("implement.integrate", "def", "Integrated abc", "reviewer")
-        summary, rows = overview(job, snap)
-        self.assertIn("1/1 integrated", summary)
-        self.assertIn("1 hidden", summary)
-        self.assertTrue(all(group == "Agents" for group, _, _ in rows))
-        self.assertEqual(overview(job, snap, show_finished=True)[1][-1][-1], "integrated")
+        self.assertIn("1/1 integrated", draw())
+        self.assertIn("1 hidden", draw())
+        self.assertNotIn("implement", draw())
+        self.assertIn("implement", draw(b"f"))
         history = "\n".join(line for line, _ in details(job, "Outcomes", "implement")[0])
         for evidence in ["Candidate abc ready", "Checked rollback", "Integrated abc", "Evict cached reads"]:
             self.assertIn(evidence, history)
         job.reopen("implement", "New requirements")
-        self.assertIn("0/1 integrated", overview(job, snap)[0])
-        self.assertEqual(overview(job, snap)[1][-1][1], "implement")
+        self.assertIn("0/1 integrated", draw(b"f"))
+        self.assertIn("implement", draw())
         history = "\n".join(line for line, _ in details(job, "Outcomes", "implement")[0])
         self.assertIn("New requirements", history)
         self.assertIn("previously verified  abc", history)
@@ -125,7 +132,7 @@ class DashboardTests(JobFixture):
         self.assertIn("Missing contract", frame)
         self.assertNotIn("task-98", frame)
         frame = render(b"f")
-        self.assertIn("task-98", frame)
+        self.assertIn("task-0 ", frame)
         self.assertIn("> task-99", frame)
         self.assertIn("> task-99", render(b"f"))
         self.assertIn("task-99  /", render(b"\r"))
@@ -134,6 +141,89 @@ class DashboardTests(JobFixture):
         self.assertIn("task-99  /  integrated", render())
         self.assertIn("101 hidden", render(b"\x1b"))
         self.assertIn("task-0 ", render(b"f"))
+
+    def test_backlog_pages_keep_workers_pinned_and_selection_across_tabs_and_reordering(self):
+        outcomes = self.manifest["outcomes"]
+        for index in range(510):
+            outcomes[f"issue-{index:03}"] = dict(outcomes["implement"])
+        for index in range(5):
+            self.manifest["slots"][f"extra-{index}"] = dict(self.manifest["slots"]["coder"])
+        job = self.load()
+        view = View()
+
+        def render(key=b""):
+            return view.render(job, {}, "monitoring", "", (100, 24), key)
+
+        frame = render(b"\t")
+        self.assertIn("1–11 of 511", frame[10])
+        self.assertIn("extra-4", frame[9])
+        self.assertIn("> implement", frame[12])
+        for key, target in [(b"\x1b[6~", "issue-010"), (b"\x1b[F", "issue-509"),
+                            (b"\x1b[5~", "issue-498"), (b"\x1bOH", "implement"),
+                            (b"\x1b[4~", "issue-509")]:
+            next_frame = render(key)
+            self.assertEqual(frame[:10], next_frame[:10])
+            self.assertIn("> " + target, "\n".join(next_frame))
+        self.assertIn("501–511 of 511", next_frame[10])
+        self.assertIn("> lead", "\n".join(render(b"\t")))
+        self.assertIn("> issue-509", "\n".join(render(b"\t")))
+        job.blocked["issue-509"] = "Needs a new brief"
+        self.assertIn("> issue-509", render()[12])
+        self.assertIn("Needs a new brief", render()[12])
+
+    def test_search_live_text_and_clear_after_inspection(self):
+        self.manifest["outcomes"]["metrics"] = dict(self.manifest["outcomes"]["implement"],
+                                                    action="验证缓存 Metrics")
+        job = self.load()
+        view = View()
+
+        def draw(key=b""):
+            return "\n".join(view.render(job, {}, "monitoring", "", (80, 14), key))
+
+        draw(b"/")
+        for char in "缓存 mEtrx":
+            draw(char.encode())
+        self.assertIn("No matching tasks", draw())
+        self.assertIn("> metrics", draw(b"\x7f"))
+        self.assertNotIn("implement", draw(b"\r"))
+        self.assertIn("Acceptance", draw(b"\r"))
+        self.assertIn("Esc clear", draw(b"\x1b"))
+        self.assertNotIn("implement", draw())
+        self.assertIn("implement", draw(b"\x1b"))
+        self.assertIn("> metrics", draw())
+
+    def test_dynamic_templates_draining_and_revision_hold(self):
+        self.manifest["templates"] = {"coder": ["fs-example-worker"]}
+        self.manifest["slots"]["coder"]["template"] = "fs-example-worker"
+        job = self.load()
+        job.state["draining"] = {"coder": {"action": "replace", "template": "new-worker"}}
+        job.state["retired"] = {"designer": True}
+        job.verified.update(dict.fromkeys(job.spec.items, {}))
+        job.state["revisions"] = {"design": {"affected": ["implement"], "reason": "Changed contract"}}
+        view = View()
+        args = job, {}, "monitoring", "", (100, 24)
+        frame = "\n".join(view.render(*args, b"j"))
+        self.assertNotIn("designer", frame)
+        self.assertIn("fs-example-worker", frame)
+        self.assertIn("replacing", frame)
+        self.assertIn("suspended", frame)
+        self.assertIn("0/1 integrated", frame)
+        self.assertIn("new-worker", "\n".join(view.render(*args, b"\r")))
+
+    def test_withdrawing_last_task_closes_inspector_and_keeps_the_roster(self):
+        view = View()
+        args = {}, "monitoring", "", (80, 24)
+        job = self.load()
+        view.render(job, *args, b"\t")
+        view.render(job, *args, b"\r")
+        self.assertTrue(view.inspect)
+        self.manifest["withdrawn"] = {"implement": "User removed requirement"}
+        frame = "\n".join(view.render(self.load(), *args))
+        self.assertFalse(view.inspect)
+        self.assertIn("Queue empty", frame)
+        self.assertIn("0/0 integrated", frame)
+        self.assertIn("designer", frame)
+        self.assertNotIn("  design ", frame)
 
     def test_reader_prioritizes_saved_work_and_keeps_full_messages_accessible(self):
         job = self.load()
@@ -208,13 +298,15 @@ class DashboardTests(JobFixture):
                 if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
                     self.fail(f"Missing {text!r} in {data!r}")
                 data.extend(os.read(master, 8192))
+            return data
 
         with os.fdopen(slave, "r", closefd=False) as terminal, \
                 patch("sys.stdin", terminal), patch("sys.stdout", terminal), \
                 Dashboard(self.path) as dashboard:
             dashboard.update({"t3": AgentObservation("working", "coder", time.time_ns() // 1_000_000)}, "monitoring")
             expect(b"working")
-            expect(b"00:00:01")
+            # Rendering and observation clocks can straddle a second boundary.
+            self.assertRegex(expect(b"working"), rb"working +\d\d:\d\d:\d\d +00:00:0[1-9]")
             os.write(master, b"f")
             expect(b"f hide finished")
             self.assertFalse(termios.tcgetattr(slave)[3] & termios.ISIG)
@@ -224,7 +316,11 @@ class DashboardTests(JobFixture):
             expect(b"Message ID:")
             os.write(master, b"q")
             expect(b"Enter inspect")
-            os.write(master, b"\t\r")
+            os.write(master, "/缓存".encode())
+            expect("/缓存".encode())
+            os.write(master, b"\x1b")
+            expect(b"> implement")
+            os.write(master, b"\x1b[4~\r")
             expect(b"Acceptance")
             ledger.write_text("{")
             expect(b"Waiting")

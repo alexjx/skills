@@ -1,6 +1,7 @@
 """Read-only two-view Team Server console. No Herdr calls or writes to the job."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 import tty
 import unicodedata
 
+from team_job_spec import OUTCOME_VERSION
 from team_protocol import blueprint_lines, parse_message
 
 
@@ -53,53 +55,79 @@ def state_times(since_ms, now_ms):
     return since, elapsed
 
 
-def agent_columns(width, role, terminal, state, since, elapsed, work):
-    identity = f"{role:<13} {terminal:<6} " if width >= 72 else ""
-    timing = f"{since:<8}  " if width >= 44 else ""
-    return f"{identity}{state:<9} {timing}{elapsed:<8}  {work}".rstrip()
+def column(text, width):
+    """Fit an ASCII identifier without shifting the columns to its right."""
+    if len(text) > width:
+        return text[:width - 1] + "…"
+    return text.ljust(width)
 
 
-def overview(job, snapshot, *, show_finished=False, width=80):
-    active = job.active_status()
-    # No extra live queries for dispatch eligibility. Display just the pending stage.
-    progress, stages = job.progress({"active": active, "ready": {}, "local": []})
-    unit = "integrated" if job.spec.outcomes else "verified"
-    summary = f"{progress} {unit}    {len(active)} active    {len(job.blocked)} blocked"
-    finished = len(job.spec.outcomes) - len(stages) if job.spec.outcomes else len(job.verified)
-    if finished and not show_finished:
-        summary += f"    {finished} hidden"
-    rows = []
+def clip(text, width):
+    """Indicate truncation in the fixed-height overview. Details retain the full text."""
+    line = next(wrap(text, width))
+    if len(line) < len(text):
+        return next(wrap(line, width - 1)) + "…"
+    return line
+
+
+def agent_columns(width, template, terminal, state, since, elapsed, work):
+    if width < 30:
+        return state
+    identity = column(template, min(22, width // 4)) + "  " if width >= 55 else ""
+    term = column(terminal, 6) + "  " if width >= 96 else ""
+    timing = f"{since:<8}  " if width >= 74 else ""
+    return f"{identity}{term}{column(state, 10)}  {timing}{elapsed:<8}  {work}".rstrip()
+
+
+def workers(job, snapshot, width):
+    tasks = {r["worker"]: r["item"] for r in job.active_status().values()}
     now_ms = time.time_ns() // 1_000_000
     for name, slot in job.spec.slots.items():
+        if name in job.state.get("retired", {}):
+            continue
         terminal = job.terminals.get(name)
         state = "unbound" if not terminal else "unknown"
         observation = snapshot.get(terminal)
         if observation:
             state = observation.quiet_status or observation.status or "unknown"
-        since, elapsed = state_times(observation.since_ms if observation else None, now_ms)
-        work = ", ".join(r["item"] for r in active.values() if r["worker"] == name)
-        label = agent_columns(width, slot.role, terminal or "-", state, since, elapsed, work)
-        rows.append(("Agents", name, label))
-    if job.spec.outcomes:
-        for name in (job.spec.outcomes if show_finished else stages):
-            stage, state = stages.get(name, ("integrated", ""))
-            label = stage.replace("_", " ")
-            if state and state != "pending":
-                label += f"  /  {state}"
-            if state == "blocked":
-                label += f"  {job.blocked[job.spec.outcomes[name].stages[stage]]}"
-            rows.append(("Outcomes", name, label))
-    else:
-        for name in job.spec.items:
-            if not show_finished and name in job.verified:
-                continue
-            state = "verified" if name in job.verified else "pending"
-            if name in job.blocked:
-                state = "blocked"
-            elif any(r["item"] == name for r in active.values()):
-                state = "active"
-            rows.append(("Items", name, state))
-    return summary, rows
+        change = job.state.get("draining", {}).get(name)
+        if change:
+            state = {"replace": "replacing", "remove": "removing"}.get(change["action"], "draining")
+        since, elapsed = state_times(observation.since_ms if observation and not change else None, now_ms)
+        yield name, agent_columns(width, slot.template or slot.role, terminal or "-", state,
+                                  since, elapsed, tasks.get(name, "-"))
+
+
+def queue_rows(job, snapshot):
+    """An accepted candidate still needs review and integration before it can be hidden."""
+    if job.spec.version >= OUTCOME_VERSION:
+        rows = job.queue(snapshot)
+        for row in rows:
+            stages = job.spec.outcomes[row["item"]].stages
+            if row["state"] == "verified" and stages["integration"] in job.verified:
+                row.update(state="integrated", reason="")
+        return rows
+    active = {r["item"]: r["worker"] for r in job.active_status().values()}
+    rows = []
+    for name in job.spec.items:
+        state = "verified" if name in job.verified else "pending"
+        if name in job.blocked:
+            state = "blocked"
+        elif name in active:
+            state = "active"
+        rows.append(dict(item=name, state=state, worker=active.get(name), reason=job.blocked.get(name, "")))
+    return rows
+
+
+def matches(item, name, query):
+    return any(query in text.casefold() for text in (name, item.context, item.action, item.done_when))
+
+
+def queue_columns(width, worker_width, state, worker, reason):
+    if width < 41:
+        return state
+    detail = reason if width >= 56 else ""
+    return f"{state:<10}  {column(worker or '-', worker_width)}  {detail or ''}".rstrip()
 
 
 def message_body(text):
@@ -163,6 +191,11 @@ def sections(job, section, name, raw):
     items = set()
     if section == "Agents":
         slot = job.spec.slots[name]
+        yield "", f"Role       {slot.role}    Terminal  {job.terminals.get(name, '-')}"
+        if slot.template:
+            yield "", f"Template   {slot.template}"
+        if replacement := job.state.get("draining", {}).get(name, {}).get("template"):
+            yield "", f"Replacing with  {replacement}"
         yield "", f"Workspace  {slot.workspace}"
         if slot.write_scope:
             yield "", f"Scope      {slot.write_scope}"
@@ -171,7 +204,14 @@ def sections(job, section, name, raw):
         outcome = job.spec.outcomes.get(name)
         items = set(outcome.stages.values()) if outcome else {name}
         if outcome:
-            yield "", f"Worker  {outcome.worker}"
+            yield "", f"Design  {outcome.design}"
+            if outcome.write_scope:
+                yield "", f"Scope   {outcome.write_scope}"
+            if outcome.sections:
+                yield "", "Sections  " + ", ".join(outcome.sections)
+        if item.depends_on:
+            yield "Depends on", "\n".join(
+                f"{dep}  {'verified' if dep in job.verified else 'pending'}" for dep in item.depends_on)
         for ident in sorted(items & job.state.get("reopened", {}).keys()):
             if ident not in job.verified:
                 yield f"Reopened  {ident}", job.state["reopened"][ident]
@@ -237,11 +277,43 @@ def details(job, section, name, width=80, raw=False):
     return rows, anchors
 
 
+HOME = {b"\x1b[H", b"\x1bOH", b"\x1b[1~", b"\x1b[7~"}
+END = {b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x1b[8~"}
+
+
+def move(index, key, page, last):
+    if key in HOME:
+        return 0
+    if key in END:
+        return last
+    step = {b"j": 1, b"k": -1, b"\x1b[B": 1, b"\x1b[A": -1,
+            b"\x1b[6~": page, b"\x1b[5~": -page}.get(key, 0)
+    return max(0, min(index + step, last))
+
+
+@dataclass
+class Cursor:
+    """Track a row by identity across updates and scroll only at viewport edges."""
+    name: str | None = None
+    index: int = 0
+    start: int = 0
+
+    def update(self, names, key, page):
+        if self.name in names:
+            self.index = names.index(self.name)
+        self.index = move(self.index, key, page, max(0, len(names) - 1))
+        self.name = names[self.index] if names else None
+        self.start = max(0, self.index - page + 1, min(self.start, self.index, len(names) - page))
+
+
 class View:
     def __init__(self):
-        self.selected = 0
-        self.selection = None
+        self.roster = Cursor()
+        self.queue = Cursor()
+        self.on_queue = False
         self.show_finished = False
+        self.searching = False
+        self.query = ""
         self.inspect = False
         self.offset = 0
         self.page = None
@@ -250,99 +322,166 @@ class View:
         self.raw = False
         self.styles = []
 
+    def search(self, key):
+        if self.searching:
+            if key == b"\x1b":
+                self.searching, self.query = False, ""
+            elif key in (b"\r", b"\n"):
+                self.searching = False
+            elif key in (b"\x7f", b"\x08"):
+                self.query = self.query[:-1]
+            elif key and (value := key.decode(errors="ignore")).isprintable():
+                self.query += value
+            return b""
+        if key == b"/":
+            self.searching, self.on_queue = True, True
+        elif key == b"\x1b":
+            self.query = ""
+        elif key == b"f":
+            self.show_finished = not self.show_finished
+        elif key == b"\t":
+            self.on_queue = not self.on_queue
+        return key
+
     def render(self, job, snapshot, status, notice, size, key=b""):
         width, height = max(2, size[0] - 1), max(1, size[1])
-        available = max(1, height - 4)
-        move = {b"j": 1, b"k": -1, b"\x1b[B": 1, b"\x1b[A": -1,
-                b"\x1b[6~": available, b"\x1b[5~": -available}.get(key, 0)
-        if key in (b"\r", b"\n"):
-            self.inspect = True
-        elif key in (b"\x1b", b"q"):
-            self.inspect, self.offset = False, 0
-        elif key == b"r" and self.inspect:
+        agents = dict(workers(job, snapshot, width))
+        tasks = queue_rows(job, snapshot)
+        if self.inspect:
+            # Keep an open task readable when it finishes, but close a withdrawn row.
+            cursor = self.queue if self.on_queue else self.roster
+            exists = any(row["item"] == cursor.name for row in tasks) if self.on_queue else cursor.name in agents
+            if key in (b"\x1b", b"q") or not exists:
+                self.inspect, self.offset, self.page = False, 0, None
+                key = b""
+        title = f"Team Server   {job.spec.job_id}   /   {status}"
+        available = max(1, height - 2 - bool(notice))
+        if not self.inspect:
+            key = self.search(key)
+            body, footer = self.overview(job, agents, tasks, width, available, key)
+            if key in (b"\r", b"\n") and (self.queue if self.on_queue else self.roster).name:
+                self.inspect = True
+        if self.inspect:
+            body, footer = self.reader(job, agents, tasks, width, available, key)
+        rows = [(title, "1;36"), *body[:available]]
+        rows.extend([("", "0")] * (available - len(body)))
+        if notice:
+            rows.append((notice, "1;33"))
+        rows.append((footer, "0"))
+        self.styles = [style for _, style in rows]
+        return [clip(text, width) for text, _ in rows[:height]]
+
+    def overview(self, job, agents, tasks, width, available, key):
+        unit = "integrated" if job.spec.version >= OUTCOME_VERSION else "verified"
+        finished = sum(row["state"] == unit for row in tasks)
+        summary = f"Queue   {finished}/{len(tasks)} {unit}"
+        if not self.show_finished and finished:
+            tasks = [row for row in tasks if row["state"] != unit]
+            summary += f"   {finished} hidden"
+        if self.query:
+            query = self.query.casefold()
+            tasks = [row for row in tasks if matches(job.spec.items[row["item"]], row["item"], query)]
+        # Reserve a row for the queue even on a short console. Only scroll the
+        # roster if the terminal cannot physically fit all of the workers.
+        headers = available >= 5
+        slots = available - 1 - 2 * headers
+        roster_height = min(len(agents), max(1, slots - 1))
+        page = max(1, slots - roster_height)
+        self.roster.update(list(agents), b"" if self.on_queue else key, roster_height)
+        self.queue.update([row["item"] for row in tasks], key if self.on_queue else b"", page)
+        agent_width = min(max(8, max(map(len, agents), default=0)), max(6, min(18, width // 6)))
+        header = agent_columns(width, "TEMPLATE", "TERM", "STATE", "SINCE", "ELAPSED", "TASK")
+        rows = [(f"  {'AGENTS':<{agent_width}}  {header}", "1")] if headers else []
+        for name in list(agents)[self.roster.start:self.roster.start + roster_height]:
+            selected = not self.on_queue and self.roster.name == name
+            rows.append((f"{'> ' if selected else '  '}{column(name, agent_width)}  {agents[name]}",
+                         "7" if selected else "0"))
+
+        start = self.queue.start
+        visible = tasks[start:start + page]
+        if len(tasks) > page or self.query:
+            span = f"{start + 1}–{start + len(visible)} of {len(tasks)}" if visible else "0 matches"
+            summary += " " * max(2, width - len(summary) - len(span)) + span
+        rows.append((summary, "1;36"))
+        # Measure across the whole filtered queue so scrolling never shifts the columns.
+        longest = max((len(row["item"]) for row in tasks), default=0)
+        name_width = max(5, width - 14) if width < 41 else min(max(16, longest), 42, width * 2 // 5)
+        worker_width = min(16, width // 5, max(8, max(map(len, agents), default=0)))
+        labels = queue_columns(width, worker_width, "STATE", "WORKER", "DETAIL")
+        if headers:
+            rows.append((f"  {'TASK':<{name_width}}  {labels}", "1"))
+        for row in visible:
+            selected = self.on_queue and self.queue.name == row["item"]
+            name = column(row["item"], name_width)
+            label = queue_columns(width, worker_width, row["state"], row["worker"], row["reason"])
+            rows.append((f"{'> ' if selected else '  '}{name}  {label}", "7" if selected else "0"))
+        if not tasks:
+            empty = "No matching tasks" if self.query else "No unfinished tasks" if finished else "Queue empty"
+            rows.append((f"  {empty}", "0"))
+
+        toggle = "hide finished" if self.show_finished else "show finished"
+        footer = f"Tab section   Enter inspect   / search   f {toggle}   PgUp/PgDn"
+        if width < 58:
+            footer = "Tab  Enter  / find  f finished"
+        if self.searching:
+            footer = f"/{self.query}▏   Enter apply   Esc clear"
+        elif self.query:
+            footer = f"/{self.query}   Esc clear   Enter inspect   f {toggle}"
+        return rows, footer
+
+    def reader(self, job, agents, tasks, width, available, key):
+        if self.on_queue:
+            name = self.queue.name
+            section = "Outcomes" if name in job.spec.outcomes else "Items"
+            task = next(row for row in tasks if row["item"] == name)
+            label = "  ".join(filter(None, (task["state"], task["worker"])))
+            reason = task["reason"]
+        else:
+            section, name = "Agents", self.roster.name
+            label = agents[name]
+            reason = ""
+        if key == b"r":
             self.raw = not self.raw
             self.offset = 0
-        elif key == b"f" and not self.inspect:
-            self.show_finished = not self.show_finished
-        # Follow the same work across refreshes, even if it finishes while open.
-        summary, rows = overview(job, snapshot, show_finished=self.show_finished or self.inspect, width=width)
-        selected = next((i for i, row in enumerate(rows) if row[:2] == self.selection), None)
-        if selected is not None:
-            self.selected = selected
-        elif self.selection is not None:
-            if self.inspect:
-                self.inspect, self.offset = False, 0
-                summary, rows = overview(job, snapshot, show_finished=self.show_finished, width=width)
-            self.selected = min(self.selected, len(rows) - 1)
-        if self.inspect:
-            section, name, label = rows[self.selected]
-            summary = f"{name}  /  {label}"
-            page = job, section, name, width, self.raw
-            if page != self.page:
-                self.lines, self.anchors = details(*page)
-                self.page = page
-            body = self.lines
-            last = max(0, len(body) - available)
-            if key == b"]":
-                self.offset = next((i for i in self.anchors if i > self.offset), last)
-            elif key == b"[":
-                self.offset = next((i for i in reversed(self.anchors) if i < self.offset), 0)
-            self.offset = max(0, min(self.offset + move, last))
-            start = self.offset
-            mode = "reader" if self.raw else "raw"
-            position = f"{start + 1}-{min(start + available, len(body))}/{len(body)}"
-            footer = f"Esc back   r {mode}   {position}   [ ] section   Up/Down scroll   PgUp/PgDn"
-            visible = body[start:start + available]
-            self.styles = [style for _, style in visible]
-            visible = [line for line, _ in visible]
-        else:
-            self.page, self.lines = None, []
-            if key == b"\t":
-                current = rows[self.selected][0]
-                self.selected = next((i for i, row in enumerate(rows) if row[0] != current), 0)
-            self.selected = max(0, min(self.selected + move, len(rows) - 1))
-            body = []
-            section = None
-            # IDs are ASCII. Size each section across all its filtered rows so
-            # scrolling never moves the status column. Leave room for the status.
-            widths = {}
-            header = agent_columns(width, "ROLE", "TERM", "STATE", "SINCE", "ELAPSED", "WORK")
-            reserves = {"Agents": header.index("ELAPSED") + 8, "Outcomes": min(26, width // 2), "Items": 8}
-            for group, name, _ in rows:
-                limit = max(6, width - 4 - reserves[group])
-                widths[group] = min(limit, max(widths.get(group, 16), len(name)))
-            for i, (group, name, label) in enumerate(rows):
-                if group != section:
-                    title = group.upper()
-                    if group == "Agents":
-                        title = f"{title:<{widths[group] + 4}}{header}"
-                    body.append(title)
-                    section = group
-                if self.selected == i:
-                    cursor = len(body)
-                column = widths[group]
-                display = name if len(name) <= column else name[:column - 1] + "…"
-                body.append(f"{'>' if self.selected == i else ' '} {display:<{column}}  {label}")
-            start = max(0, min(cursor - available // 2, len(body) - available))
-            visible = body[start:start + available]
-            self.styles = []
-            toggle = "hide finished" if self.show_finished else "show finished"
-            footer = f"f {toggle}   Up/Down move   Tab section   Enter inspect"
-        self.selection = rows[self.selected][:2]
-        lines = [f"Team Server   {job.spec.job_id}   /   {status}", summary,
-                 *visible]
-        lines.extend([""] * (height - len(lines) - 2))
-        lines.extend([notice, footer])
-        return [next(wrap(text, width)) for text in lines[:height]]
+        page = job, section, name, width, self.raw
+        if (page, reason) != self.page:
+            self.lines, self.anchors = details(*page)
+            if reason:
+                prefix = [(line, "1") for line in wrap(reason, width, words=True)]
+                self.lines = prefix + self.lines
+                self.anchors = [i + len(prefix) for i in self.anchors]
+            self.page = page, reason
+        count = max(1, available - 1)
+        last = max(0, len(self.lines) - count)
+        if key == b"]":
+            self.offset = next((i for i in self.anchors if i > self.offset), last)
+        elif key == b"[":
+            self.offset = next((i for i in reversed(self.anchors) if i < self.offset), 0)
+        self.offset = move(self.offset, key, count, last)
+        start = self.offset
+        mode = "reader" if self.raw else "raw"
+        position = f"{start + 1}-{min(start + count, len(self.lines))}/{len(self.lines)}"
+        footer = f"Esc back   r {mode}   {position}   [ ] section   Up/Down scroll   PgUp/PgDn"
+        return [(f"{name}  /  {label}", "1"), *self.lines[start:start + count]], footer
 
-    def style(self, i, text):
-        if i == 0:
-            return "1;36"
-        if not self.inspect and text.startswith("> "):
-            return "7"
-        if 2 <= i < len(self.styles) + 2:
-            return self.styles[i - 2]
-        return "0"
+
+def read_key(source):
+    """Read one key, including UTF-8 search text and CSI/SS3 navigation keys."""
+    key = os.read(source, 1)
+    if key == b"\x1b":
+        if select.select([source], [], [], 0.03)[0]:
+            key += os.read(source, 1)
+            if key in (b"\x1b[", b"\x1bO"):
+                while len(key) < 10 and select.select([source], [], [], 0.03)[0]:
+                    char = os.read(source, 1)
+                    key += char
+                    if not char or char.isalpha() or char == b"~":
+                        break
+    elif key and key[0] >= 0xc2:
+        for _ in range(1 + (key[0] >= 0xe0) + (key[0] >= 0xf0)):
+            if select.select([source], [], [], 0.03)[0]:
+                key += os.read(source, 1)
+    return key
 
 
 class Dashboard:
@@ -409,7 +548,7 @@ class Dashboard:
                 frame = revision, size, observation, tick, self.message
                 if key or frame != previous:
                     frame_lines = view.render(job, *observation, frame[-1], size, key)
-                    lines = [(text, view.style(i, text)) for i, text in enumerate(frame_lines)]
+                    lines = list(zip(frame_lines, view.styles))
                     previous, valid = frame, revision
             except (OSError, ValueError, TypeError, LookupError, AttributeError):
                 # An editor can temporarily leave a partial manifest. Keep the last good frame.
@@ -426,12 +565,8 @@ class Dashboard:
                 os.write(target, "".join(output).encode("utf-8", "replace"))
                 shown, shown_size = lines, size
             if select.select([source], [], [], 0.3)[0]:
-                key = os.read(source, 1)
+                key = read_key(source)
                 if not key:
                     break
-                if key == b"\x1b" and select.select([source], [], [], 0.03)[0]:
-                    key += os.read(source, 2)
-                    if key in (b"\x1b[5", b"\x1b[6") and select.select([source], [], [], 0.03)[0]:
-                        key += os.read(source, 1)
             else:
                 key = b""

@@ -1,5 +1,6 @@
 """Render actual ledgers and exercise the Team Server's interactive terminal."""
 import os
+import re
 import select
 import termios
 import time
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 from test_job import JobFixture, state_path, AgentObservation
 from team_job import stop_from_dashboard, instance_lock, Job
-from team_dashboard import Dashboard, View, details, wrap
+from team_dashboard import Dashboard, View, details, paint, wrap
 
 
 class LegacyDashboardTests(JobFixture):
@@ -76,6 +77,26 @@ class DashboardTests(JobFixture):
         self.assertIn("00:00:02", next(line for line in draw(3726) if "idle" in line))
         self.assertIn("00:00:03", "\n".join(draw(3727, 40)))
         self.assertIn("unknown", next(line for line in frame if "lead" in line))
+
+    def test_state_color_is_confined_to_the_label_after_clipping(self):
+        job = self.load()
+        snapshot = {"t1": AgentObservation("done"), "t3": AgentObservation("working")}
+        for width in (25, 54, 80, 120):
+            view = View()
+
+            def draw(key=b""):
+                lines = view.render(job, snapshot, "blocked", "", (width, 24), key)
+                colored = [paint(line, style) for line, style in zip(lines, view.styles)]
+                self.assertEqual([re.sub(r"\x1b\[[0-9;]+m", "", line) for line in colored], lines)
+                return "\n".join(colored)
+
+            frame = draw()
+            self.assertIn("\x1b[1;32mdone\x1b[0;7m", frame)
+            self.assertIn("\x1b[1;36mworking\x1b[0m", frame)
+            self.assertIn("\x1b[1;33mwaiting\x1b[0;7m", draw(b"\t"))
+            if width >= 54:
+                self.assertIn("\x1b[1;31mblocked\x1b[0;1;36m", frame)
+                self.assertIn("\x1b[1;33mwaiting\x1b[0;1m", draw(b"\r"))
 
     def test_reports_are_distinct_from_review_and_integration(self):
         job = self.load()
@@ -351,7 +372,7 @@ class DashboardTests(JobFixture):
             dashboard.update({"t3": AgentObservation("working", "coder", time.time_ns() // 1_000_000)}, "monitoring")
             expect(b"working")
             # Rendering and observation clocks can straddle a second boundary.
-            self.assertRegex(expect(b"working"), rb"working +\d\d:\d\d:\d\d +00:00:0[1-9]")
+            self.assertRegex(expect(b"working"), rb"\x1b\[1;36mworking\x1b\[0m +\d\d:\d\d:\d\d +00:00:0[1-9]")
             os.write(master, b"x")
             expect(b"Stop queue?")
             os.write(master, b"n")

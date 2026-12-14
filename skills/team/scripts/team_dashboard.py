@@ -70,13 +70,48 @@ def clip(text, width):
     return line
 
 
+STATE_COLORS = {
+    "working": 36, "active": 36, "monitoring": 36, "starting": 36,
+    "ready": 32, "done": 32, "verified": 32, "integrated": 32, "complete": 32,
+    "waiting": 33, "pending": 33, "draining": 33, "replacing": 33, "removing": 33,
+    "reported": 35, "changed": 35, "suspended": 35,
+    "blocked": 31, "steering blocked": 31, "error": 31, "missing": 31, "expired": 31,
+    "idle": 90, "deferred": 90, "finished": 90, "unbound": 90, "unknown": 90,
+    "standby": 90, "stopped": 90, "waiting for job data": 33, "orchestrator_finished": 31,
+}
+
+
+@dataclass(frozen=True)
+class StateLabel:
+    text: str
+    state: str
+    offset: int = 0
+
+    def row(self, prefix, base):
+        return prefix + self.text, (base, len(prefix) + self.offset, self.state)
+
+
+def paint(text, style):
+    """Apply trusted terminal styles only after sanitizing and clipping the row."""
+    if isinstance(style, tuple):
+        style, start, state = style
+        color = STATE_COLORS.get(state)
+        if color and text.startswith(state, start):
+            end = start + len(state)
+            restore = "0" if style == "0" else f"0;{style}"
+            text = (f"{text[:start]}\x1b[1;{color}m{text[start:end]}"
+                    f"\x1b[{restore}m{text[end:]}")
+    return f"\x1b[{style}m{text}\x1b[0m"
+
+
 def agent_columns(width, template, terminal, state, since, elapsed, work):
     if width < 30:
-        return state
+        return StateLabel(state, state)
     identity = column(template, min(22, width // 4)) + "  " if width >= 55 else ""
     term = column(terminal, 6) + "  " if width >= 96 else ""
     timing = f"{since:<8}  " if width >= 74 else ""
-    return f"{identity}{term}{column(state, 10)}  {timing}{elapsed:<8}  {work}".rstrip()
+    text = f"{identity}{term}{column(state, 10)}  {timing}{elapsed:<8}  {work}".rstrip()
+    return StateLabel(text, state, len(identity + term))
 
 
 def workers(job, snapshot, width):
@@ -328,7 +363,7 @@ class View:
             if key in (b"\x1b", b"q") or not exists:
                 self.inspect, self.offset, self.page = False, 0, None
                 key = b""
-        title = f"Team Server   {job.spec.job_id}   /   {status}"
+        title = StateLabel(status, status).row(f"Team Server   {job.spec.job_id}   /   ", "1;36")
         available = max(1, height - 2 - bool(notice))
         if not self.inspect:
             key = self.search(key)
@@ -337,7 +372,7 @@ class View:
                 self.inspect = True
         if self.inspect:
             body, footer = self.reader(job, agents, tasks, width, available, key)
-        rows = [(title, "1;36"), *body[:available]]
+        rows = [title, *body[:available]]
         rows.extend([("", "0")] * (available - len(body)))
         if notice:
             rows.append((notice, "1;33"))
@@ -368,11 +403,11 @@ class View:
         self.queue.update([row["item"] for row in tasks], key if self.on_queue else b"", page)
         agent_width = min(max(8, max(map(len, agents), default=0)), max(6, min(18, width // 6)))
         header = agent_columns(width, "TEMPLATE", "TERM", "STATE", "SINCE", "ELAPSED", "TASK")
-        rows = [(f"  {'AGENTS':<{agent_width}}  {header}", "1")] if headers else []
+        rows = [(f"  {'AGENTS':<{agent_width}}  {header.text}", "1")] if headers else []
         for name in list(agents)[self.roster.start:self.roster.start + roster_height]:
             selected = not self.on_queue and self.roster.name == name
-            rows.append((f"{'> ' if selected else '  '}{column(name, agent_width)}  {agents[name]}",
-                         "7" if selected else "0"))
+            prefix = f"{'> ' if selected else '  '}{column(name, agent_width)}  "
+            rows.append(agents[name].row(prefix, "7" if selected else "0"))
 
         start = self.queue.start
         visible = tasks[start:start + page]
@@ -391,7 +426,8 @@ class View:
             selected = self.on_queue and self.queue.name == row["item"]
             name = column(row["item"], name_width)
             label = queue_columns(width, worker_width, row["state"], row["worker"], row["reason"])
-            rows.append((f"{'> ' if selected else '  '}{name}  {label}", "7" if selected else "0"))
+            prefix = f"{'> ' if selected else '  '}{name}  "
+            rows.append(StateLabel(label, row["state"]).row(prefix, "7" if selected else "0"))
         if not tasks:
             empty = "No matching tasks" if self.query else "No unfinished tasks" if finished else "Queue empty"
             rows.append((f"  {empty}", "0"))
@@ -413,7 +449,7 @@ class View:
             name = self.queue.name
             section = "Outcomes" if name in job.spec.outcomes else "Items"
             task = next(row for row in tasks if row["item"] == name)
-            label = "  ".join(filter(None, (task["state"], task["worker"])))
+            label = StateLabel("  ".join(filter(None, (task["state"], task["worker"]))), task["state"])
             reason = task["reason"]
         else:
             section, name = "Agents", self.roster.name
@@ -441,7 +477,7 @@ class View:
         mode = "reader" if self.raw else "raw"
         position = f"{start + 1}-{min(start + count, len(self.lines))}/{len(self.lines)}"
         footer = f"Esc back   r {mode}   {position}   [ ] section   Up/Down scroll   PgUp/PgDn"
-        return [(f"{name}  /  {label}", "1"), *self.lines[start:start + count]], footer
+        return [label.row(f"{name}  /  ", "1"), *self.lines[start:start + count]], footer
 
 
 def read_key(source):
@@ -560,7 +596,7 @@ class Dashboard:
                 for i, (text, style) in enumerate(lines):
                     if not full and i < len(shown) and lines[i] == shown[i]:
                         continue
-                    output.append(f"\x1b[{i + 1};1H\x1b[2K\x1b[{style}m{text}\x1b[0m")
+                    output.append(f"\x1b[{i + 1};1H\x1b[2K{paint(text, style)}")
                 os.write(target, "".join(output).encode("utf-8", "replace"))
                 shown, shown_size = lines, size
             if select.select([source], [], [], 0.3)[0]:

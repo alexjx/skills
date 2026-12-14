@@ -1,10 +1,11 @@
 """Exercise the job ledger, queue and monitoring gates together."""
+import json
 import os
 from unittest.mock import Mock, patch
 
 from test_job import AgentObservation, Job, JobFixture
 from team_job import execute, parser
-from team_server import Engine, queue_hint, work_blocked
+from team_server import DeliveryNotAttempted, Engine, Steering, queue_hint, work_blocked
 
 
 class SteeringTests(JobFixture):
@@ -15,12 +16,127 @@ class SteeringTests(JobFixture):
         self.job = self.load()
         self.verify(self.job, "design", "designer", str(self.blueprint))
         self.job.record_local("implement.approve", "approved", "Reviewed", "reviewer")
+        self.command("queue", "stop")
 
     def command(self, *argv):
         args = parser().parse_args(["--job-file", str(self.path), *argv])
         return execute(self.job, args)
 
+    def test_empty_and_populated_queue_stay_quiet_until_execution_starts(self):
+        manifest = self.path.read_bytes()
+        self.path.write_text(json.dumps(dict(self.manifest, outcomes={}, items={})))
+        engine = Engine(self.job.spec.config, "t9")
+        send = Mock(return_value={"turn": 1})
+        with patch.object(engine.client, "has_recent_hc_message", return_value=False) as history:
+            for now in range(0, 900, 10):
+                snapshot = {"t1": "working" if now < 700 else "idle"}
+                if now >= 800:
+                    snapshot["t2"] = "error"
+                steering = queue_hint(self.path, {k: AgentObservation(v) for k, v in snapshot.items()})
+                self.assertEqual(steering.mode, "standby")
+                engine.step(snapshot, now, send, steering=steering)
+            history.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(engine.state["idle_attempts"], 0)
+        self.path.write_bytes(manifest)
+        for status in ("working", "idle", "done"):
+            snapshot = {"t1": AgentObservation(status), "t2": AgentObservation("error")}
+            self.assertEqual(queue_hint(self.path, snapshot), Steering("standby"))
+        self.assertFalse(self.command("queue", "list")["running"])
+        self.command("queue", "start")
+        steering = queue_hint(self.path, {"t1": AgentObservation("idle")})
+        self.assertEqual(steering.mode, "enabled")
+        for now in range(900, 960, 10):
+            engine.step({"t1": "idle"}, now, send, steering=steering)
+        send.assert_not_called()
+        engine.step({"t1": "idle"}, 960, send, steering=steering)
+        send.assert_called_once()
+
+    def test_dispatch_and_assignment_retry_require_run_but_reports_can_drain(self):
+        self.runtime.send.reset_mock()
+        with self.assertRaisesRegex(ValueError, "job queue start"):
+            self.job.dispatch("implement", "coder")
+        self.runtime.send.assert_not_called()
+        self.assertFalse(self.job.active())
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}), self.assertRaisesRegex(ValueError, "terminal"):
+            self.command("queue", "start")
+        self.command("queue", "start")
+        self.runtime.send.side_effect = DeliveryNotAttempted("Unavailable")
+        with self.assertRaises(DeliveryNotAttempted):
+            self.job.dispatch("implement", "coder")
+        ident = next(reversed(self.job.assignments))
+        self.runtime.send.side_effect = None
+        self.command("queue", "stop")
+        with self.assertRaisesRegex(ValueError, "job queue start"):
+            self.job.recover_delivery(ident, "retry", "Absent")
+        self.assertEqual(self.runtime.send.call_count, 1)
+        self.command("queue", "start")
+        self.job.recover_delivery(ident, "retry", "Absent")
+        self.command("queue", "stop")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+            self.job.report(ident, "Saved checkpoint")
+        self.assertEqual(queue_hint(self.path, {}), Steering("standby"))
+
+    def test_stop_preserves_backlog_and_cancels_in_flight_observation(self):
+        self.command("queue", "start")
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        steering = queue_hint(self.path, {})
+        self.command("queue", "start")
+        self.assertEqual(steering, queue_hint(self.path, {}))
+        for now in range(0, 60, 10):
+            engine.step({"t1": "idle"}, now, send, steering=steering)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}), self.assertRaisesRegex(ValueError, "terminal"):
+            self.command("queue", "stop")
+        self.command("queue", "stop")
+        self.assertEqual(queue_hint(self.path, {}), Steering("standby"))
+        self.assertEqual(self.command("queue", "list")["remaining"], 1)
+        self.command("queue", "start")
+        with patch.object(engine.client, "delivery_route", return_value=["t1"]), \
+                patch.object(engine.client, "call") as call, self.assertRaises(DeliveryNotAttempted):
+            engine.step({"t1": "idle"}, 60, engine.client.send, steering=steering)
+        call.assert_not_called()
+        self.assertEqual(engine.state["idle_attempts"], 0)
+        new_run = queue_hint(self.path, {})
+        self.assertNotEqual(new_run.run, steering.run)
+        engine.step({"t1": "idle"}, 70, send, steering=new_run)
+        self.command("queue", "stop")
+        for now in range(80, 900, 10):
+            engine.step({"t1": "idle", "t2": "error"}, now, send, steering=queue_hint(self.path, {}))
+        send.assert_not_called()
+
+    def test_stop_during_route_check_prevents_worker_error_delivery(self):
+        self.command("queue", "start")
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+
+        def route(statuses):
+            self.command("queue", "stop")
+            return ["t1"]
+
+        with patch.object(engine.client, "delivery_route", side_effect=route), \
+                patch.object(engine.client, "call") as call, self.assertRaises(DeliveryNotAttempted):
+            engine.step({"t1": "idle", "t2": "error"}, 0, engine.client.send,
+                        steering=queue_hint(self.path, {}))
+        call.assert_not_called()
+        self.assertEqual(engine.state["worker_error_reminders"], 0)
+
+    def test_active_design_and_revision_keep_steering_without_queue_rows(self):
+        self.command("queue", "remove", "implement", "--reason", "User withdrew task")
+        job = self.job
+        self.assertEqual(queue_hint(self.path, {}).mode, "standby")
+        with self.assertRaisesRegex(ValueError, "No unfinished"):
+            self.command("queue", "start")
+        job.revise_design("design", "New contract")
+        self.assertEqual(queue_hint(self.path, {}).mode, "standby")
+        self.command("queue", "start")
+        self.assertEqual(queue_hint(self.path, {}).mode, "enabled")
+        job.reopen("design", "New contract")
+        job.dispatch("design", "designer")
+        self.assertEqual(queue_hint(self.path, {}).mode, "enabled")
+
     def test_design_change_persists_before_interrupt_and_requires_reconciliation(self):
+        self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         self.assertIn("Write scope: src/cache, tests/cache", self.job.assignments[ident]["brief"])
 
@@ -47,6 +163,7 @@ class SteeringTests(JobFixture):
         self.assertEqual(self.job.state["revision_history"][0]["reason"], "New contract")
 
     def test_revision_drain_preserves_report_but_prevents_stale_acceptance(self):
+        self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             self.job.start(ident)
@@ -63,14 +180,15 @@ class SteeringTests(JobFixture):
             self.job.decide("complete", "Not done")
 
     def test_all_branches_blocked_silences_every_channel_until_reopened(self):
+        self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         self.job.resolve(ident, "blocked", "Missing requirement", None, True, False)
         self.assertTrue(work_blocked(self.job))
-        self.assertEqual(queue_hint(self.path, {}), ("", False, True))
+        self.assertEqual(queue_hint(self.path, {}), Steering("blocked"))
         engine = Engine(self.job.spec.config, "t9")
         send = Mock(return_value={"turn": 1})
         for now in range(0, 900, 10):
-            engine.step({"t1": "working" if now < 700 else "idle", "t2": "error"}, now, send, blocked=True)
+            engine.step({"t1": "working" if now < 700 else "idle", "t2": "error"}, now, send, steering=Steering("blocked"))
         send.assert_not_called()
         self.assertEqual(engine.state["steering"], "blocked")
         self.manifest["outcomes"]["independent"] = dict(self.manifest["outcomes"]["implement"])
@@ -82,20 +200,22 @@ class SteeringTests(JobFixture):
         send.assert_called_once()
 
     def test_a_busy_worker_does_not_hide_available_capacity(self):
+        self.command("queue", "start")
         snapshot = {"t1": AgentObservation("idle"), "t2": AgentObservation("working"),
                     "t3": AgentObservation("idle")}
-        hint, actionable, blocked = queue_hint(self.path, snapshot)
-        self.assertFalse(blocked)
-        self.assertTrue(actionable)
+        steering = queue_hint(self.path, snapshot)
+        self.assertEqual(steering.mode, "enabled")
+        self.assertTrue(steering.actionable)
         engine = Engine(self.job.spec.config, "t9")
         send = Mock(return_value={"turn": 1})
         for now in range(0, 80, 10):
-            engine.step({k: v.status for k, v in snapshot.items()}, now, send, hint=hint, actionable=True)
+            engine.step({k: v.status for k, v in snapshot.items()}, now, send, steering=steering)
         send.assert_called_once()
         self.assertIn("Dispatch implement", send.call_args.args[0])
         self.assertIn("coder", send.call_args.args[0])
 
     def test_job_block_persists_and_cannot_be_overwritten_by_completion(self):
+        self.command("queue", "start")
         self.job.decide("blocked", "Waiting for user")
         self.runtime.server_status.return_value = {"ready": False, "state": "blocked"}
         self.assertEqual(self.command("server", "status")["steering"], "blocked")

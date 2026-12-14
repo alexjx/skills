@@ -4,7 +4,7 @@
 
 Run `job server start` to start or reuse this job's Herdr terminal. Every new server, including one reopened for inspection, needs the job's live orchestrator as its Herdr parent. An existing dashboard can outlive its parent. If status reports `parentless`, run `job server shutdown` and then `job server start` while the orchestrator is live.
 
-Confirm `ready: true` before dispatch. Tell the user the returned terminal ID and how to inspect it with `hc attach <terminal>`. The orchestrator continues to receive instructions and make decisions. The dashboard only displays this job.
+Confirm `ready: true` before dispatch. Tell the user the returned terminal ID and how to inspect it with `hc attach <terminal>`. The orchestrator continues to receive instructions and make decisions. The dashboard displays this job and lets the operator stop its queue.
 
 `job server status` distinguishes a live terminal from active monitoring. If the server exits unexpectedly, run `job server start` when resuming work. Orchestrator dispatch also starts a missing server. A deliberately paused server needs an explicit start. There is no independent restart process while every agent is idle.
 
@@ -14,12 +14,17 @@ From another console in the same Herdr session, run `job server attach` or `hc a
 
 The queue shows reports first, then work in progress, ready tasks, blockers, suspensions, waiting tasks and verified candidates. Within each state, tasks keep queue order. Inspect a task for its scope, dependencies, readiness reason and assignment evidence. A ready task may still need an available worker. Use `job status --full` to check eligibility.
 
+- If the orchestrator forgets to stop, press `x` in the overview and `y` to confirm. Any other key cancels. This has the same effect as `job queue stop`. If another job command holds the ledger lock, wait for it to finish and retry. Only the orchestrator can restart execution.
 - Press `/` to filter tasks as you type. Search matches the task ID, context, action and acceptance criteria. Enter applies the search and Esc clears it.
 - Press `f` to show or hide integrated outcomes and verified legacy items. Verified candidates awaiting review or integration stay visible. Progress always counts the full queue, even during search. Reopened or suspended work reappears automatically.
 - The roster shows the worker template or role, current state and active assignment. `SINCE` shows the local time Herdr reported the state. `ELAPSED` ticks every second. A dash indicates unavailable data. Narrow terminals prioritize elapsed time. Monitoring refreshes agent states at each poll. Paused dashboards retain the ledger without polling agents.
 - In the reader, `]` and `[` jump between assignments, newest first. Press `r` for raw messages with protocol headers, setup instructions and reply commands. Use `job message <id>` for saved messages.
 
 ## Steering state
+
+The dashboard starts in `standby` and refreshes the roster and backlog without sending reminders or consuming monitoring runtime. Adding jobs, loading guides and changing workers leave steering off. Only the orchestrator can run `job queue start` to begin supervision of unfinished work. Repeating the command during a run preserves the timers. A temporary idle turn while waiting for a report keeps the run active.
+
+Run `job queue stop` when intentionally stopping execution. This blocks new dispatches and assignment retries, leaves the dashboard live, preserves assignments and suppresses all reminders. It does not interrupt workers. The display reflects changes at the next poll. Blocking the job, completing it, stopping the server or shutting it down also ends the run. After a pause or human blocker, restore server readiness and run `job queue start` when resuming execution. Standalone watchdogs retain their original behavior.
 
 Use `job server status` to distinguish the live dashboard from reminder delivery. `steering` shows whether the monitor can send reminders. When every unfinished branch depends on an explicitly blocked stage and no assignments or design revisions remain to reconcile, the server keeps observing the roster and suppresses all three reminder types. It displays `steering blocked` and automatically rechecks after a stage reopens or independent work appears. One blocked task leaves other branches running.
 

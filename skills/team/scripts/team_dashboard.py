@@ -13,7 +13,7 @@ import time
 import tty
 import unicodedata
 
-from team_job_spec import OUTCOME_VERSION
+from team_queue import queue_summary
 from team_protocol import blueprint_lines, parse_message
 
 
@@ -96,27 +96,6 @@ def workers(job, snapshot, width):
         since, elapsed = state_times(observation.since_ms if observation and not change else None, now_ms)
         yield name, agent_columns(width, slot.template or slot.role, terminal or "-", state,
                                   since, elapsed, tasks.get(name, "-"))
-
-
-def queue_rows(job, snapshot):
-    """An accepted candidate still needs review and integration before it can be hidden."""
-    if job.spec.version >= OUTCOME_VERSION:
-        rows = job.queue(snapshot)
-        for row in rows:
-            stages = job.spec.outcomes[row["item"]].stages
-            if row["state"] == "verified" and stages["integration"] in job.verified:
-                row.update(state="integrated", reason="")
-        return rows
-    active = {r["item"]: r["worker"] for r in job.active_status().values()}
-    rows = []
-    for name in job.spec.items:
-        state = "verified" if name in job.verified else "pending"
-        if name in job.blocked:
-            state = "blocked"
-        elif name in active:
-            state = "active"
-        rows.append(dict(item=name, state=state, worker=active.get(name), reason=job.blocked.get(name, "")))
-    return rows
 
 
 def matches(item, name, query):
@@ -346,7 +325,7 @@ class View:
     def render(self, job, snapshot, status, notice, size, key=b""):
         width, height = max(2, size[0] - 1), max(1, size[1])
         agents = dict(workers(job, snapshot, width))
-        tasks = queue_rows(job, snapshot)
+        tasks = job.queue(snapshot)
         if self.inspect:
             # Keep an open task readable when it finishes, but close a withdrawn row.
             cursor = self.queue if self.on_queue else self.roster
@@ -372,12 +351,15 @@ class View:
         return [clip(text, width) for text, _ in rows[:height]]
 
     def overview(self, job, agents, tasks, width, available, key):
-        unit = "integrated" if job.spec.version >= OUTCOME_VERSION else "verified"
-        finished = sum(row["state"] == unit for row in tasks)
+        counts = queue_summary(job, tasks)
+        unit, finished = counts["unit"], counts["finished"]
         summary = f"Queue   {finished}/{len(tasks)} {unit}"
+        if self.query:
+            summary += f"   {counts['remaining']} unfinished overall"
         if not self.show_finished and finished:
             tasks = [row for row in tasks if row["state"] != unit]
-            summary += f"   {finished} hidden"
+            if not self.query:
+                summary += f"   {finished} hidden"
         if self.query:
             query = self.query.casefold()
             tasks = [row for row in tasks if matches(job.spec.items[row["item"]], row["item"], query)]
@@ -427,6 +409,8 @@ class View:
             footer = f"/{self.query}▏   Enter apply   Esc clear"
         elif self.query:
             footer = f"/{self.query}   Esc clear   Enter inspect   f {toggle}"
+        if counts["running"] and not self.searching:
+            footer = "x stop queue   " + footer
         return rows, footer
 
     def reader(self, job, agents, tasks, width, available, key):
@@ -530,8 +514,9 @@ class Dashboard:
             print(f"Team Server dashboard unavailable ({type(exc).__name__})", file=sys.stderr)
 
     def _loop(self, source, target):
-        from team_job import Job, state_path
+        from team_job import Job, state_path, stop_from_dashboard
         view = View()
+        confirming = None
         paths = self.path, state_path(self.path)
         valid = previous = shown = shown_size = None
         lines = []
@@ -544,11 +529,30 @@ class Dashboard:
                 revision = tuple((stat.st_ino, stat.st_mtime_ns) for stat in (p.stat() for p in paths))
                 if revision != valid:
                     job = Job(self.path)
+                if confirming and key:
+                    if key == b"y":
+                        try:
+                            stop_from_dashboard(self.path, confirming)
+                        except (OSError, ValueError, RuntimeError, LookupError) as exc:
+                            self.notice(f"Stop failed. {exc}")
+                        else:
+                            self.notice("Queue stopped. Current assignments preserved.")
+                            job = Job(self.path)
+                    confirming, key = None, b""
+                    previous = None
+                elif key == b"x" and not view.inspect and not view.searching:
+                    confirming = job.state.get("queue_run")
+                    key = b""
+                if not job.state.get("queue_run") and observation[1] in {"monitoring", "steering blocked"}:
+                    observation = observation[0], "standby"
                 tick = int(time.time()) if observation[0] else None
-                frame = revision, size, observation, tick, self.message
+                frame = revision, size, observation, tick, confirming, self.message
                 if key or frame != previous:
                     frame_lines = view.render(job, *observation, frame[-1], size, key)
                     lines = list(zip(frame_lines, view.styles))
+                    if confirming:
+                        prompt = "Stop queue? y confirm   any other key cancels"
+                        lines[-1] = (clip(prompt, size[0] - 1), "1;33")
                     previous, valid = frame, revision
             except (OSError, ValueError, TypeError, LookupError, AttributeError):
                 # An editor can temporarily leave a partial manifest. Keep the last good frame.

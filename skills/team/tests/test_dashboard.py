@@ -6,6 +6,7 @@ import time
 from unittest.mock import patch
 
 from test_job import JobFixture, state_path, AgentObservation
+from team_job import stop_from_dashboard, instance_lock, Job
 from team_dashboard import Dashboard, View, details, wrap
 
 
@@ -184,6 +185,7 @@ class DashboardTests(JobFixture):
         for char in "缓存 mEtrx":
             draw(char.encode())
         self.assertIn("No matching tasks", draw())
+        self.assertIn("2 unfinished overall", draw())
         self.assertIn("> metrics", draw(b"\x7f"))
         self.assertNotIn("implement", draw(b"\r"))
         self.assertIn("Acceptance", draw(b"\r"))
@@ -281,6 +283,20 @@ class DashboardTests(JobFixture):
         self.assertEqual(list(wrap("中英", 2)), ["中", "英"])
         self.assertNotIn("\x1b", "".join(wrap("x\x1b]52;dangerous\a", 8)))
 
+    def test_operator_stop_checks_run_and_serializes_with_dispatch(self):
+        job = self.load()
+        old_run = job.state["queue_run"]
+        job.set_queue_running(False)
+        job.set_queue_running(True)
+        with self.assertRaisesRegex(ValueError, "Queue changed"):
+            stop_from_dashboard(self.path, old_run)
+        current = job.state["queue_run"]
+        with instance_lock(state_path(self.path)), self.assertRaisesRegex(RuntimeError, "job command"):
+            stop_from_dashboard(self.path, current)
+        self.assertEqual(Job(self.path).state["queue_run"], current)
+        stop_from_dashboard(self.path, current)
+        self.assertNotIn("queue_run", Job(self.path).state)
+
     def test_terminal_navigation_refresh_recovery_and_restoration(self):
         self.verify(self.load(), "design", "designer", str(self.blueprint))
         master, slave = os.openpty()
@@ -307,6 +323,14 @@ class DashboardTests(JobFixture):
             expect(b"working")
             # Rendering and observation clocks can straddle a second boundary.
             self.assertRegex(expect(b"working"), rb"working +\d\d:\d\d:\d\d +00:00:0[1-9]")
+            os.write(master, b"x")
+            expect(b"Stop queue?")
+            os.write(master, b"n")
+            expect(b"x stop queue")
+            os.write(master, b"/xy")
+            expect(b"/xy")
+            os.write(master, b"\x1b")
+            expect(b"x stop queue")
             os.write(master, b"f")
             expect(b"f hide finished")
             self.assertFalse(termios.tcgetattr(slave)[3] & termios.ISIG)

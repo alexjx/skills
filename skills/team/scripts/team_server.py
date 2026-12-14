@@ -531,11 +531,13 @@ class HC:
                 break
         return False
 
-    def send(self, message, *, statuses=QUIET_STATES):
+    def send(self, message, *, statuses=QUIET_STATES, before_send=None):
         try:
             route = self.delivery_route(statuses)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             raise DeliveryNotAttempted(str(exc)) from exc
+        if before_send:
+            before_send()
         return self.call(["send", "--json", *route, message])
 
     def delivery_route(self, statuses):
@@ -570,23 +572,33 @@ def work_blocked(job):
                    for ident, item in job.spec.items.items())
 
 
+@dataclasses.dataclass(frozen=True)
+class Steering:
+    mode: str = "enabled"
+    hint: str = ""
+    actionable: bool = False
+    run: str | None = None
+
+
 def queue_hint(job_file, snapshot):
-    """Return reminder text, available work and a job-wide stage block."""
+    """A live roster alone never creates a reason to steer the orchestrator."""
     if not job_file:
-        return "", False, False
+        return Steering()
     from team_job import Job
+    from team_queue import queue_summary
     try:
         job = Job(job_file)
+        run = job.state.get("queue_run")
+        if not run:
+            return Steering("standby")
         if work_blocked(job):
-            return "", False, True
+            return Steering("blocked")
         if snapshot.get(job.spec.config.orchestrator, AgentObservation(None)).status not in QUIET_STATES:
-            return "", False, False
+            return Steering(run=run)
         rows = job.queue(snapshot)
     except (ValueError, OSError, LookupError, TypeError, AttributeError):
-        # A partial manifest must not disable the existing inactivity monitor.
-        return "Check job lint before dispatch.", False, False
-    if not rows:
-        return "", False, False
+        # Never infer unattended work from a partial manifest. Retry on the next poll.
+        return Steering("waiting for job data")
     actions = []
     for record in job.active():
         if record.get("report"):
@@ -597,15 +609,19 @@ def queue_hint(job_file, snapshot):
             actions.append(f"Dispatch {row['item']} to an eligible worker such as {row['eligible'][0]}.")
             break
     if actions:
-        return " ".join(actions), True, False
-    for row in rows:
-        if row["reason"] != "Integrated":
-            return f"Check {row['item']} ({row['state']}). Run job queue list for details.", False, False
-    return "All queue entries are integrated. Check remaining acceptance and cleanup.", False, False
+        return Steering(run=run, hint=" ".join(actions), actionable=True)
+    counts = queue_summary(job, rows)
+    if counts["remaining"]:
+        return Steering(run=run, hint=f"{counts['remaining']} unfinished. Check {counts['first_unfinished']} "
+                              "and run job queue list for the full backlog.")
+    if rows:
+        return Steering(run=run, hint="All queue entries are finished. Check remaining acceptance and cleanup.")
+    return Steering(run=run)
 
 
 class Engine:
-    def __init__(self, cfg, terminal=None):
+    def __init__(self, cfg, terminal=None, *, job_file=None):
+        self.job_file = job_file
         self.cfg = cfg
         self.client = HC(cfg)
         self.state = load_state(cfg)
@@ -642,7 +658,7 @@ class Engine:
             emit(outcome.capitalize(), self.cfg.run_id)
         return outcome
 
-    def step(self, snapshot, now, send, *, hint="", actionable=False, blocked=False):
+    def step(self, snapshot, now, send, *, steering=Steering()):
         if outcome := self.finish_if_decided():
             return outcome
         orchestrator_status = snapshot.get(self.cfg.orchestrator)
@@ -652,20 +668,21 @@ class Engine:
             emit("Stopped", f"Orchestrator {self.cfg.orchestrator} exited before a job decision")
             return "orchestrator_finished"
         if self.state.get("terminal"):
-            steering = "blocked" if blocked else "enabled"
-            if self.state.get("steering") != steering:
-                self.state["steering"] = steering
+            if (self.state.get("steering") != steering.mode or self.state.get("queue_run") != steering.run):
+                self.state["queue_run"] = steering.run
+                self.state["steering"] = steering.mode
+                self.state["working_reminder_attempted"] = False
                 self.idle_gate.reset()
                 self.working_gate.reset()
                 self.save()
-            if blocked:
+            if steering.mode != "enabled":
                 return "monitoring"
         if self.cooldown_until is None:
             remaining = max(0, self.cfg.cooldown_seconds - (time.time() - self.state["last_sent_wall"]))
             self.cooldown_until = now + remaining if self.state["reminders"] else now
         resumed = self.state["pending"] and orchestrator_status in {"working", "changed"}
         budget_reset = self.state["idle_attempts"] and (
-            orchestrator_status == "working" or (not actionable and "working" in snapshot.values()))
+            orchestrator_status == "working" or (not steering.actionable and "working" in snapshot.values()))
         if budget_reset:
             self.state["idle_attempts"] = 0
         if resumed:
@@ -675,7 +692,7 @@ class Engine:
         if resumed:
             emit("Activity", f"Orchestrator {self.cfg.orchestrator} resumed after the idle reminder")
         # A busy teammate does not prevent the lead from using other idle capacity.
-        idle_snapshot = {self.cfg.orchestrator: orchestrator_status} if actionable else snapshot
+        idle_snapshot = {self.cfg.orchestrator: orchestrator_status} if steering.actionable else snapshot
         ready = self.idle_gate.observe(idle_snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
         if self.notify_worker_errors(snapshot, send):
@@ -719,8 +736,8 @@ class Engine:
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
                 "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
                 "and record the decision. See Wait for messages in the team skill.")
-        if hint:
-            body = hint + "\n\n" + body
+        if steering.hint:
+            body = steering.hint + "\n\n" + body
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
         previous = self.state.copy()
         previous_cooldown = self.cooldown_until
@@ -794,6 +811,19 @@ class Engine:
             self.save()
             raise
 
+    def confirm_steering(self):
+        # A block can arrive during a slow snapshot or working-history check.
+        if self.state.get("terminal") and read_decision(self.cfg):
+            raise DeliveryNotAttempted("Steering stopped by the job decision")
+        if self.job_file:
+            from team_job import state_path
+            try:
+                run = json.loads(state_path(self.job_file).read_text()).get("queue_run")
+            except (ValueError, OSError, AttributeError) as exc:
+                raise DeliveryNotAttempted("Cannot confirm queue execution") from exc
+            if not run or run != self.state.get("queue_run"):
+                raise DeliveryNotAttempted("Queue execution stopped or changed")
+
     def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
         role = "watchdog"
         if self.state.get("terminal"):
@@ -806,9 +836,11 @@ class Engine:
                    f"From: {role}-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', role)} | {role}\n"
                    f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
         summary = f"{subject} to {self.cfg.orchestrator} (#{number})"
-        # A block can arrive during a slow snapshot or working-history check.
-        if self.state.get("terminal") and read_decision(self.cfg):
-            raise DeliveryNotAttempted("Steering stopped by the job decision")
+        if self.job_file:
+            # Herdr checks the live route first. A stop can arrive during those calls.
+            delivery["before_send"] = self.confirm_steering
+        else:
+            self.confirm_steering()
         emit("Sending", summary)
         result = send(message, **delivery)
         if not isinstance(result, dict) or type(result.get("turn")) is not int:
@@ -854,7 +886,7 @@ def run(cfg, job_file=None):
 
 def serve(cfg, self_id, stop, *, persistent, job_file=None):
     """One server may supervise several active periods separated by pauses."""
-    engine = Engine(cfg, self_id if persistent else None)
+    engine = Engine(cfg, self_id if persistent else None, job_file=job_file)
     engine.save()
     started = time.monotonic()
     next_poll = started
@@ -875,7 +907,7 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
             engine.finish_if_decided()
         elif not decision and request is True and previous != "monitoring":
             # Reset observation timers, preserving durable reminder budgets.
-            engine = Engine(cfg, self_id)
+            engine = Engine(cfg, self_id, job_file=job_file)
             engine.save()
             last_snapshot = None
             started = next_poll = time.monotonic()
@@ -885,7 +917,9 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
 
         if engine.state["outcome"] == "monitoring":
             now = time.monotonic()
-            if now - started >= cfg.max_runtime_seconds:
+            # A persistent dashboard can wait days for its first task. Limit only
+            # an active monitoring period, never time spent in standby or blocked.
+            if started is not None and now - started >= cfg.max_runtime_seconds:
                 engine.state["outcome"] = "expired"
                 engine.save()
                 emit("Expired", "Maximum runtime reached. Job remains incomplete")
@@ -896,9 +930,12 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
                         log_agents(snapshot, last_snapshot, cfg.orchestrator)
                         last_snapshot = snapshot
                     statuses = {ident: agent.status for ident, agent in snapshot.items()}
-                    hint, actionable, blocked = queue_hint(job_file, snapshot)
-                    engine.step(statuses, time.monotonic(), engine.client.send,
-                                hint=hint, actionable=actionable, blocked=blocked)
+                    steering = queue_hint(job_file, snapshot)
+                    if steering.mode != "enabled":
+                        started = None
+                    elif started is None or steering.run != engine.state.get("queue_run"):
+                        started = time.monotonic()
+                    engine.step(statuses, time.monotonic(), engine.client.send, steering=steering)
                     if persistent and engine.state["outcome"] == "monitoring" and not engine.state["ready"]:
                         engine.state["ready"] = True
                         engine.save()
@@ -914,7 +951,8 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
                     emit("Error", str(exc))
                 next_poll = time.monotonic() + cfg.poll_seconds
                 if engine.state["outcome"] == "monitoring":
-                    status = "steering blocked" if engine.state.get("steering") == "blocked" else "monitoring"
+                    mode = engine.state.get("steering", "enabled")
+                    status = {"enabled": "monitoring", "blocked": "steering blocked"}.get(mode, mode)
                     present("update", last_snapshot or {}, status)
 
         outcome = engine.state["outcome"]

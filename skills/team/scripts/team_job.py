@@ -15,6 +15,7 @@ import sys
 import time
 import uuid
 
+import team_queue
 import team_worktree
 from team_job_spec import BLUEPRINT_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
 from team_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
@@ -139,8 +140,7 @@ class Job:
             raise
 
     def queue(self, snapshot):
-        from team_queue import queue
-        return queue(self, snapshot)
+        return team_queue.queue(self, snapshot)
 
     def orchestrator_guides(self):
         self.spec.require_staffing()
@@ -187,6 +187,31 @@ class Job:
         require_terminal(self.spec.config.orchestrator)
         if self.state.get("orchestrator_guides") != guides_revision(self.orchestrator_guides()):
             raise ValueError("Run job start in the orchestrator terminal to load the current guides")
+
+    def require_dispatch(self):
+        self.require_orchestrator_guides()
+        if not self.state.get("queue_run"):
+            self.require_open_job()
+            raise ValueError("Queue is stopped. Run job queue start before dispatch")
+        self.lint()
+
+    def set_queue_running(self, running):
+        require_terminal(self.spec.config.orchestrator)
+        if running:
+            self.require_orchestrator_guides()
+            if not (self.spec.items.keys() - self.verified.keys() or self.active() or self.state.get("revisions")):
+                raise ValueError("No unfinished work to start")
+            self.require_running()
+            if not self.state.get("queue_run"):
+                self.state["queue_run"] = uuid.uuid4().hex
+                self.save()
+        else:
+            self.stop_queue()
+        return {"running": running}
+
+    def stop_queue(self):
+        if self.state.pop("queue_run", None):
+            self.save()
 
     def worker_event(self, name, action, terminal, **detail):
         history = self.state.setdefault("worker_history", {}).setdefault(name, [])
@@ -356,9 +381,12 @@ class Job:
                 return f"active writer {record['worker']} overlaps the workspace"
         return None
 
-    def require_running(self):
+    def require_open_job(self):
         if read_decision(self.spec.config):
             raise ValueError("The Team Server has a terminal job decision")
+
+    def require_running(self):
+        self.require_open_job()
         status = self.runtime.server_status()
         if (status.get("state") in {"missing", "finished"}
                 and os.environ.get("HC_TERMINAL_ID") == self.spec.config.orchestrator):
@@ -395,8 +423,7 @@ class Job:
                 for dep in self.spec.designer_dependencies(self.spec.items[item_id])]
 
     def dispatch(self, item_id, worker):
-        self.require_orchestrator_guides()
-        self.lint()
+        self.require_dispatch()
         if reason := self.eligibility(item_id, worker):
             raise ValueError(f"Cannot dispatch {item_id} to {worker}: {reason}")
         self.require_running()
@@ -500,8 +527,7 @@ class Job:
         if assignment:
             if record.get("report"):
                 raise ValueError(f"Worker already reported for {ident}")
-            self.require_orchestrator_guides()
-            self.lint()
+            self.require_dispatch()
             if reason := self.suspended(record["item"]):
                 raise ValueError(reason)
             self.require_running()
@@ -791,7 +817,8 @@ class Job:
             if resolution := record.get("resolution"):
                 ident = record["item"]
                 stalled[ident] = 0 if resolution["progress"] else stalled.get(ident, 0) + 1
-        return {**summary, "revisions": self.state.get("revisions", {}), "ready": ready, "local": local,
+        return {**summary, "queue": team_queue.queue_summary(self, self.queue(observations)),
+                "revisions": self.state.get("revisions", {}), "ready": ready, "local": local,
                 "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
                 "workers": {name: {"terminal": terminal, "context": self.contexts.get(name),
                                    "status": observations[terminal].status if terminal in observations else "untracked"}
@@ -829,9 +856,8 @@ class Job:
                     state = "pending"
                 stages[name] = [stage, state]
                 break
-        total = len(self.spec.outcomes)
-        progress = f"{total - len(stages)}/{total}" if total else f"{len(self.verified)}/{len(self.spec.items)}"
-        return progress, stages
+        counts = status["queue"]
+        return f"{counts['finished']}/{counts['total']}", stages
 
     def compact(self, status):
         progress, stages = self.progress(status)
@@ -846,7 +872,7 @@ class Job:
                         and status["workers"][worker]["status"] in QUIET_STATES):
                     switches[ident] = worker
                     break
-        return {"progress": progress, **({"outcomes": stages} if stages else {}),
+        return {"progress": progress, "queue": status["queue"], **({"outcomes": stages} if stages else {}),
                 **({"revisions": status["revisions"]} if status.get("revisions") else {}),
                 **({"draining": status["draining"]} if status.get("draining") else {}),
                 **({"check_context": switches} if switches else {}),
@@ -881,12 +907,23 @@ class Job:
                 raise ValueError("Verify at least one implementation outcome")
             if self.state.get("revisions"):
                 raise ValueError("Resolve pending design revisions before completion")
+            team_queue.require_finished(self)
             if (not self.spec.items or self.active() or self.blocked
                     or self.spec.items.keys() - self.verified.keys()):
                 raise ValueError("Verify all job items and resolve active assignments before completion")
             team_worktree.require_clean(self)
         write_decision(self.spec.config, outcome, evidence)
+        self.set_queue_running(False)
         return {"decision": outcome}
+
+
+def stop_from_dashboard(path, expected_run):
+    """Serialize human intervention with dispatch and only stop the run shown."""
+    with instance_lock(state_path(path), owner="job command"):
+        job = Job(path)
+        if not expected_run or job.state.get("queue_run") != expected_run:
+            raise ValueError("Queue changed. Check the current run before stopping")
+        job.stop_queue()
 
 
 def parser():
@@ -894,7 +931,6 @@ def parser():
     cli.add_argument("--job-file", required=True, type=Path)
     commands = cli.add_subparsers(dest="command", required=True)
 
-    import team_queue
     import team_workers
     team_queue.register(commands)
     team_workers.register(commands)
@@ -984,7 +1020,6 @@ def parser():
 def execute(job, args):
     match args.command:
         case "queue":
-            import team_queue
             return team_queue.execute(job, args)
         case "templates" | "worker" | "roster":
             import team_workers
@@ -1012,6 +1047,8 @@ def execute(job, args):
             if args.action == "clear-block":
                 clear_block(job.spec.config)
                 return {"decision": "cleared"}
+            if args.action in {"stop", "shutdown"}:
+                job.set_queue_running(False)
             operation = {"start": job.start_server, "status": job.runtime.server_status,
                          "attach": job.runtime.server_status, "stop": job.runtime.pause_server,
                          "shutdown": job.runtime.shutdown_server}[args.action]

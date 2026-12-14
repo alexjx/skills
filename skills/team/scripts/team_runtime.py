@@ -346,8 +346,8 @@ class Runtime:
         missing = [agent for agent in self.cfg.agents if members[agent].status in {None, "missing", "finished"}]
         result = {"terminal": ident, "state": "starting" if missing else "ready", "ready": not missing,
                   "unavailable_agents": missing}
-        if "--job-file" in record["argv"] and state.get("steering") == "blocked":
-            result["steering"] = "blocked"
+        if "--job-file" in record["argv"] and state.get("steering"):
+            result["steering"] = state["steering"]
         return result
 
     def server_status(self) -> dict:

@@ -7,7 +7,7 @@ from team_protocol import scoped_blueprint, validate_blueprint
 from team_server import QUIET_STATES
 
 
-ORDER = ("reported", "working", "ready", "blocked", "suspended", "waiting", "verified")
+ORDER = ("reported", "working", "ready", "blocked", "suspended", "waiting", "verified", "integrated")
 
 
 def saved_assignment(job, item):
@@ -41,6 +41,27 @@ def waiting_for(job, name, outcome):
     return None
 
 
+def queue_summary(job, rows):
+    """Compute completion over the full manifest, before search or display filters."""
+    unit = "integrated" if job.spec.version >= OUTCOME_VERSION else "verified"
+    remaining = [row["item"] for row in rows if row["state"] != unit]
+    return {"state": "unfinished" if remaining else "finished" if rows else "empty",
+            "running": bool(job.state.get("queue_run")), "unit": unit, "total": len(rows), "finished": len(rows) - len(remaining),
+            "remaining": len(remaining), "first_unfinished": next(iter(remaining), None)}
+
+
+def require_finished(job):
+    rows = job.queue({})
+    summary = queue_summary(job, rows)
+    if not rows:
+        raise ValueError("Queue is empty. Register implementation work before claiming completion")
+    if summary["remaining"]:
+        row = next(row for row in rows if row["state"] != summary["unit"])
+        raise ValueError(f"Verify all queued jobs. {summary['remaining']} unfinished, including "
+                         f"{row['item']} ({row['state']}). Run job queue list")
+    return summary
+
+
 def queue(job, snapshot):
     """Keep task readiness independent of worker capacity. Never poll Herdr here."""
     active = job.active()
@@ -49,6 +70,17 @@ def queue(job, snapshot):
                  if slot.role == "coder" and (obs := snapshot.get(job.terminals.get(name)))
                  and obs.status in QUIET_STATES]
     rows = []
+    if job.spec.version < OUTCOME_VERSION:
+        for name in job.spec.items:
+            record = assignments.get(name)
+            state = "verified" if name in job.verified else "pending"
+            if name in job.blocked:
+                state = "blocked"
+            elif record:
+                state = "active"
+            rows.append({"item": name, "state": state, "worker": record["worker"] if record else None,
+                         "reason": job.blocked.get(name, ""), "eligible": []})
+        return rows
     for name, outcome in job.spec.outcomes.items():
         stages = outcome.stages
         record = assignments.get(name)
@@ -56,17 +88,20 @@ def queue(job, snapshot):
         eligible = []
         if reason := job.suspended(name):
             state = "suspended"
+        elif record:
+            state, reason = assignment_state(record)
         elif name in job.verified:
             state = "verified"
             worker = saved_assignment(job, name).get("worker")
-            reason = "Integrated"
-            for label in ("review", "integration"):
-                stage = stages[label]
-                if stage not in job.verified:
+            for stage in stages.values():
+                if reason := job.suspended(stage):
+                    state = "suspended"
+                    break
+                if stage in job.blocked or stage not in job.verified or stage in assignments:
                     reason = f"Blocked at {stage}: {job.blocked[stage]}" if stage in job.blocked else f"Awaiting {stage}"
                     break
-        elif record:
-            state, reason = assignment_state(record)
+            else:
+                state, reason = "integrated", "Integrated"
         elif blocked := next((i for i in (name, outcome.design, stages["brief_approval"]) if i in job.blocked), None):
             state, reason = "blocked", f"{blocked}: {job.blocked[blocked]}"
         elif reason := waiting_for(job, name, outcome):
@@ -83,7 +118,10 @@ def queue(job, snapshot):
 def register(commands):
     cli = commands.add_parser("queue", help="Inspect and maintain the implementation queue")
     actions = cli.add_subparsers(dest="action", required=True)
+    actions.add_parser("start", help="Begin or resume supervised queue execution")
+    actions.add_parser("stop", help="Stop steering without changing jobs or assignments")
     actions.add_parser("list", help="List all current tasks, including verified candidates")
+    actions.add_parser("check", help="Require a nonempty, fully finished queue")
     add = actions.add_parser("add", help="Append a prepared implementation brief")
     add.add_argument("--file", type=Path, required=True)
     update = actions.add_parser("update", help="Replace a brief before approval")
@@ -140,12 +178,17 @@ def check_change(job, name, action):
 
 
 def execute(job, args):
-    if job.spec.version < OUTCOME_VERSION:
-        raise ValueError("The implementation queue requires a manifest with outcomes")
+    if args.action in {"start", "stop"}:
+        return job.set_queue_running(args.action == "start")
+    if args.action == "check":
+        job.lint(allow_empty=True)
+        return require_finished(job)
     if args.action == "list":
-        rows = queue(job, job.runtime.members())
-        return {"total": len(rows), "verified": sum(r["state"] == "verified" for r in rows),
+        rows = job.queue(job.runtime.members())
+        return {**queue_summary(job, rows), "verified": sum(r["item"] in job.verified for r in rows),
                 "queue": rows, "withdrawn": job.spec.withdrawn}
+    if job.spec.version < OUTCOME_VERSION:
+        raise ValueError("Editing the implementation queue requires a manifest with outcomes")
     job.require_orchestrator_guides()
     if args.action in {"add", "update"}:
         name, brief = read_brief(job, args.file, getattr(args, "item", None))

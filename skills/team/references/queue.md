@@ -2,6 +2,10 @@
 
 Run `job queue list` to see every current task in dashboard order. The output includes the total, verified candidate count and withdrawal reasons. Use `job item <id>` for the brief and dependency evidence. The queue tracks one row per implementation. Keep design, approval, review and integration evidence in the [job ledger](job-schema.md#stages).
 
+The `running` field in `job queue list` and `job status` records the orchestrator’s execution intent. Run `job queue start` when starting work and `job queue stop` when intentionally pausing it. While stopped, new assignments and assignment retries are rejected. Workers can still open previously sent assignments and report results. The backlog remains visible in both cases. See [steering state](team-server.md#steering-state) for reminder behavior.
+
+Run `job queue check` before reporting that the queue is finished. It fails on an empty queue or any remaining entry, including blocked, suspended and waiting jobs or candidates awaiting review or integration. `job status` and `job queue list` show the same queue state, remaining count and first unfinished ID. `verified` counts candidate verifications, while `finished` counts fully integrated outcomes (verified items for legacy jobs). A dashboard search only filters the displayed rows. A finished queue still requires final job acceptance and cleanup.
+
 ## Add a task
 
 Start with a verified blueprint. Save one JSON brief per task in the job's artifacts directory. The `design` field names the verified design stage. The script checks the selected sections against its saved snapshot, including the shared section. Omit `sections` to use the entire blueprint.
@@ -31,6 +35,7 @@ The command adds the task and syncs the linked checklist. Obtain brief approval 
 Read reported work first. Reconcile outstanding reports before starting another assignment on the same worker. Within each state the list preserves queue priority. Choose the first ready task with a suitable worker in `eligible`, using `job status --full` to diagnose unavailable slots or prepare context. A ready task with no eligible workers stays in the queue. Only dispatch binds a worker.
 
 ```sh
+job queue start
 job dispatch cache-eviction --to coder-2
 ```
 

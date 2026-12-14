@@ -75,6 +75,7 @@ Prime the cache, update and read the new value. Delete and expect a miss.
             self.manifest["outcomes"]["implement"] = dict(implementation, design="design", worker="coder")
         job = self.load()
         job.start()
+        job.set_queue_running(True)
         job.bind("designer", "t2")
         job.bind("coder", "t3")
         for worker in ("designer", "coder"):

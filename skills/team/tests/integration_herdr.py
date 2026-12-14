@@ -296,6 +296,13 @@ def run_job_cli(*, combined=False):
     job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
     spec = json.loads(manifest.read_text())
     assert spec["version"] == 4
+    if combined:
+        config = Path(spec["server_config"])
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5)))
+        initial = job("server", "start")
+        terminals.append(initial["terminal"])
+        assert initial["ready"] and initial["steering"] == "standby", initial
+        expect_screen(initial["terminal"], "standby")
     spec.update(designer="lead" if combined else "designer", reviewer="lead" if combined else "reviewer")
     roles = ("coder",) if combined else ("designer", "coder", "reviewer")
     for role in roles:
@@ -340,7 +347,30 @@ def run_job_cli(*, combined=False):
 
     started = job("server", "start")
     watcher = started["terminal"]
-    terminals.append(watcher)
+    if combined:
+        assert watcher == initial["terminal"]
+        assert job("queue", "list")["remaining"]
+        expect_screen(watcher, "standby")
+        assert job("server", "status")["steering"] == "standby"
+        job("queue", "start")
+        expect_screen(watcher, "monitoring")
+        assert job("server", "status")["steering"] == "enabled"
+        expect_screen(watcher, "x stop queue")
+        hc("keys", watcher, "x")
+        expect_screen(watcher, "Stop queue?")
+        hc("keys", watcher, "y")
+        expect_screen(watcher, "Queue stopped")
+        expect_screen(watcher, "standby")
+        backlog = job("queue", "list")
+        assert backlog["remaining"] and not backlog["running"], backlog
+        try:
+            job("dispatch", "implement", "--to", "coder")
+        except RuntimeError as exc:
+            assert "job queue start" in str(exc), exc
+        else:
+            raise AssertionError("Dashboard stop allowed dispatch")
+    else:
+        terminals.append(watcher)
     assert started["ready"], (started, hc("get", watcher), hc("read", "--json", watcher))
     assert hc("get", watcher)["parent"] == lead
     legacy = JOB_SCRIPT.with_name("hc_job.py")
@@ -375,6 +405,7 @@ def run_job_cli(*, combined=False):
         watcher = restarted["terminal"]
         terminals.append(watcher)
         assert hc("get", watcher)["parent"] == lead
+    job("queue", "start")
     workers = {}
     for role in roles:
         if combined:
@@ -453,6 +484,8 @@ Check that --limit 0 exits with status 2.
         extra.write_text(json.dumps(dict(spec["outcomes"]["implement"], id="extra")))
         assert job("queue", "add", "--file", str(extra))["total"] == 2
         expect_screen(watcher, "extra")
+        assert job("queue", "list")["remaining"] == 2
+        assert job("status")["queue"]["state"] == "unfinished"
         assert job("queue", "remove", "extra", "--reason", "Narrowed scope")["total"] == 1
         assert job("server", "status")["terminal"] == watcher
     assert "implement" not in job("status")["ready"]
@@ -472,6 +505,7 @@ Check that --limit 0 exits with status 2.
         expected.add("design")
     assert set(job("sync-checklist")["updated"]) == expected
     assert plan.read_text().count("- [x]") == 5
+    assert job("queue", "check")["state"] == "finished"
     for role in workers:
         wait_state(workers[role], "idle")
         job("release", role)

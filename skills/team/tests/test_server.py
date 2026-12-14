@@ -615,6 +615,30 @@ class FileTests(unittest.TestCase):
             self.assertEqual(w.run(cfg), 2)
         self.assertEqual(json.loads(cfg.state.read_text())["outcome"], "expired")
 
+    def test_standby_does_not_consume_monitoring_runtime(self):
+        stop = w.threading.Event()
+        cfg = w.dataclasses.replace(self.config, max_runtime_seconds=30)
+        clock = iter([0, 1000, 1010])
+        now = 0
+        modes = iter(["standby", "enabled", "enabled"])
+
+        def advance(_):
+            nonlocal now
+            mode = next(modes)
+            self.assertEqual(w.load_state(cfg)["steering"], mode)
+            self.assertTrue(w.load_state(cfg)["ready"])
+            now = next(clock, None)
+            if now is None:
+                stop.set()
+
+        now = next(clock)
+        with patch.object(w.time, "monotonic", side_effect=lambda: now), \
+                patch.object(w.HC, "snapshot", return_value={"t1": w.AgentObservation("idle")}), \
+                patch.object(w, "queue_hint", side_effect=[w.Steering("standby"), w.Steering(), w.Steering()]), \
+                patch.object(stop, "wait", side_effect=advance), patch.object(w.HC, "send") as send:
+            w.serve(cfg, "t9", stop, persistent=True)
+        send.assert_not_called()
+
     def test_server_pauses_resumes_and_retains_dashboard_after_completion(self):
         cfg = self.config
         stop = w.threading.Event()

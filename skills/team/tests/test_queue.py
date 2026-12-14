@@ -62,6 +62,39 @@ class QueueTests(JobFixture):
         self.job.record_local("storage.integrate", "def", "Integrated", "reviewer")
         self.assertEqual(self.command("list")["queue"][-1]["reason"], "Integrated")
 
+    def test_queue_check_distinguishes_empty_waiting_review_and_finished(self):
+        self.setup_design()
+        self.approve("implement")
+        self.verify(self.job, "implement", "coder", "abc")
+        with self.assertRaisesRegex(ValueError, "1 unfinished.*implement"):
+            self.command("check")
+        self.job.record_local("implement.review", "abc", "Approved", "reviewer")
+        self.assertEqual(self.command("list")["remaining"], 1)
+        self.job.record_local("implement.integrate", "def", "Integrated", "reviewer")
+        self.assertEqual(self.command("check")["state"], "finished")
+        self.add("backlog")
+        listed = self.command("list")
+        self.assertEqual((listed["state"], listed["total"], listed["remaining"]), ("unfinished", 2, 1))
+        self.assertEqual(listed["queue"][0]["state"], "waiting")
+        self.assertEqual(self.job.compact(self.job.status())["queue"]["first_unfinished"], "backlog")
+        with self.assertRaisesRegex(ValueError, "backlog"):
+            self.command("check")
+        with self.assertRaisesRegex(ValueError, "backlog"):
+            self.job.decide("complete", "Initial work finished")
+        self.command("remove", "backlog", "--reason", "User withdrew")
+        self.assertEqual(self.command("check")["state"], "finished")
+        self.job.reopen("implement.review", "Review again")
+        with self.assertRaisesRegex(ValueError, "1 unfinished"):
+            self.command("check")
+
+    def test_empty_queue_is_not_finished(self):
+        self.setup_design()
+        self.command("remove", "implement", "--reason", "User withdrew")
+        self.assertEqual(self.command("list")["state"], "empty")
+        self.assertEqual(self.job.compact(self.job.status())["progress"], "0/0")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            self.command("check")
+
     def test_priority_changes_preserve_dependencies_and_order_on_reload(self):
         self.setup_design()
         self.add("a")

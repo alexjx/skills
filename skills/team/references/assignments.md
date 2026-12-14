@@ -51,7 +51,7 @@ The first `design` is the command and the second is the design ID. By default th
 
 ## Close a worker
 
-A report ends a worker's turn. Keep the coding session and worktree available through verified integration and keep the designer available for design revisions. Use `job worker show <slot>` to check terminal ownership and recorded assignments.
+A report ends a worker's turn. Keep the coding session and worktree available through verified integration and keep the designer available for design revisions. Use `job worker show <slot>` to check the current terminal and active assignment. Inspect the queue item for previous handoffs.
 
 When the role's final handoff is verified and the session is idle, done, or exited, reconcile the assignment and run `job release <slot>`. For a terminal launched by this job, run `hc kill <terminal>` if it is live, then `hc rm <terminal>` once it has exited. A pre-existing terminal returns to its owner after release.
 

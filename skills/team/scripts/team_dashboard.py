@@ -86,11 +86,13 @@ def workers(job, snapshot, width):
         if name in job.state.get("retired", {}):
             continue
         terminal = job.terminals.get(name)
+        change = job.state.get("draining", {}).get(name)
+        if not terminal and not change and name not in tasks:
+            continue
         state = "unbound" if not terminal else "unknown"
         observation = snapshot.get(terminal)
         if observation:
             state = observation.quiet_status or observation.status or "unknown"
-        change = job.state.get("draining", {}).get(name)
         if change:
             state = {"replace": "replacing", "remove": "removing"}.get(change["action"], "draining")
         since, elapsed = state_times(observation.since_ms if observation and not change else None, now_ms)
@@ -202,7 +204,7 @@ def sections(job, section, name, raw):
         yield "Acceptance", item.done_when
     for ident, record in reversed(job.assignments.items()):
         if section == "Agents":
-            if record["worker"] != name:
+            if record["worker"] != name or "resolution" in record:
                 continue
         elif record["item"] not in items:
             continue
@@ -224,13 +226,6 @@ def sections(job, section, name, raw):
                 yield from brief_sections(brief)
         if blueprint := record.get("blueprint"):
             yield "Blueprint", blueprint["text"]
-    if section == "Agents":
-        events = job.state.get("worker_history", {}).get(name, [])
-        if events:
-            yield None, "Session history"
-            for event in reversed(events):
-                parts = event["terminal"], event["action"], event.get("item"), event.get("evidence")
-                yield "", "  ".join(filter(None, parts))
 
 
 def details(job, section, name, width=80, raw=False):

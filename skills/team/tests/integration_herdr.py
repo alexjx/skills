@@ -513,12 +513,10 @@ Check that --limit 0 exits with status 2.
     for role in workers:
         wait_state(workers[role], "idle")
         job("release", role)
-        contexts = 4 if role == "reviewer" else 1
-        assert [event["action"] for event in job("worker", "show", role)["events"]] == (
-            (["launched", "draining", "released", "launched", "replaced"] if combined else ["launched"])
-            + ["context"] * contexts + ["released"]
-        )
-    assert job("status", "--full")["unbound_slots"] == sorted(roles)
+    status = job("status", "--full")
+    assert status["unbound_slots"] == ([] if combined else sorted(roles)), status
+    assert status["queue"]["state"] == "finished"
+    assert "worker_history" not in json.loads(manifest.with_suffix(".state.json").read_text())
     job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
     assert wait_server("complete")["terminal"] == watcher
     assert hc("get", watcher)["state"] == "live"

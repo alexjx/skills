@@ -122,4 +122,5 @@ def manage(job, action, worker, base="HEAD", branch=None):
         raise ValueError(f"Worktree {path} is missing or moved. Reconcile its Git registration first")
     del managed[worker]
     job.save()
+    job.prune_slot(worker)
     return {**result, "removed": True}

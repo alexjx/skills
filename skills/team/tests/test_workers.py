@@ -46,11 +46,24 @@ class RosterTests(JobFixture):
         self.assertEqual(call.kwargs, {"template": "hosted"})
         self.assertEqual(json.loads(self.path.read_text())["slots"]["extra"]["template"], "hosted")
         self.job.release("extra")
+        self.assertNotIn("extra", self.job.spec.slots)
+        self.assertNotIn("extra", self.job.status()["unbound_slots"])
+        self.assertNotIn("worker_history", self.job.state)
+        self.runtime.launch_worker.side_effect = RuntimeError("Interrupted")
+        with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+            self.cli("worker", "add", "extra", "--template", "hosted", "--workspace", str(workspace))
+        retry_name = self.runtime.launch_worker.call_args.args[1]
+        self.assertNotEqual(call.args[1], retry_name)
+        self.job = Job(self.path, runtime=self.runtime)
         self.runtime.verify_route.return_value[1]["foreground"]["cwd"] = str(workspace)
         with self.assertRaisesRegex(ValueError, "approved slot template"):
             self.job.bind("extra", "t4")
+        self.runtime.launch_worker.side_effect = None
+        self.job.launch("extra")
+        self.assertEqual(self.runtime.launch_worker.call_args.args[1], retry_name)
+        self.assertNotIn("extra", self.job.state["pending_launch"])
 
-    def test_default_managed_workspace_and_retirement_preserve_history(self):
+    def test_retirement_keeps_managed_slot_only_until_cleanup(self):
         for args in (["init", "-q"], ["-c", "user.name=Fixture", "-c", "user.email=test@example.com",
                                       "-c", "commit.gpgSign=false", "commit", "-qm", "Base", "--allow-empty"]):
             subprocess.run(["git", "-C", self.project, *args], check=True)
@@ -60,12 +73,15 @@ class RosterTests(JobFixture):
         self.assertEqual(self.cli("worker", "remove", "extra"), {"retired": "extra"})
         self.assertIn("extra", self.job.state["worktrees"])
         self.assertNotIn("extra", self.job.terminals)
-        self.assertEqual(self.cli("worker", "show", "extra")["events"][-1]["action"], "retired")
+        shown = self.cli("worker", "show", "extra")
+        self.assertTrue(shown["retired"])
+        self.assertNotIn("events", shown)
+        self.assertNotIn("assignments", shown)
         with self.assertRaisesRegex(ValueError, "retired"):
             self.job.launch("extra")
-        self.cli("worker", "resume", "extra")
-        self.assertNotIn("extra", self.job.state["retired"])
         self.cli("worktree", "remove", "extra")
+        self.assertNotIn("extra", self.job.state["retired"])
+        self.assertNotIn("extra", Job(self.path).spec.slots)
 
     def test_drain_and_resume_block_new_work(self):
         self.cli("worker", "drain", "designer")

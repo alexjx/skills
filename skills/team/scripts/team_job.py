@@ -213,18 +213,6 @@ class Job:
         if self.state.pop("queue_run", None):
             self.save()
 
-    def worker_event(self, name, action, terminal, **detail):
-        history = self.state.setdefault("worker_history", {}).setdefault(name, [])
-        history.append({"action": action, "terminal": terminal, **detail})
-        self.save()
-
-    def worker_history(self, name):
-        self.slot(name)
-        return {"worker": name, "terminal": self.terminals.get(name),
-                "events": self.state.get("worker_history", {}).get(name, []),
-                "assignments": {ident: {"item": record["item"], "resolution": record.get("resolution")}
-                                for ident, record in self.assignments.items() if record["worker"] == name}}
-
     def start_server(self):
         result = self.runtime.ensure_server()
         deadline = time.monotonic() + 5
@@ -275,7 +263,8 @@ class Job:
             raise ValueError("Bind a terminal launched with the approved slot template")
         self.runtime.label_worker(self.spec.config.orchestrator, terminal, slot.role)
         self.terminals[name] = terminal
-        self.worker_event(name, "bound", terminal)
+        self.state.get("pending_launch", {}).pop(name, None)
+        self.save()
         return {"worker": name, "terminal": terminal}
 
     def launch(self, name):
@@ -292,7 +281,8 @@ class Job:
         else:
             terminal = self.launch_command(name, slot)
         self.terminals[name] = terminal
-        self.worker_event(name, "launched", terminal, template=slot.template)
+        self.state.get("pending_launch", {}).pop(name, None)
+        self.save()
         return {"worker": name, "terminal": terminal}
 
     def launch_command(self, name, slot):
@@ -301,13 +291,30 @@ class Job:
         return self.runtime.launch_worker(self.spec.config.orchestrator, f"{stem}-{suffix}",
                                           slot.workspace, slot.launch, slot.role)
 
+    def prune_slot(self, name):
+        """Drop a released template slot once its operational references are gone."""
+        if (name in self.terminals or name in self.state.get("worktrees", {})
+                or name in self.state.get("draining", {}) or name in self.state.get("pending_launch", {})
+                or name in {self.spec.designer, self.spec.reviewer}
+                or any(outcome.worker == name for outcome in self.spec.outcomes.values())
+                or not self.slot(name).template):
+            return
+        self.update_manifest(lambda raw: raw["slots"].pop(name))
+        if self.state.get("retired", {}).pop(name, None):
+            self.save()
+
     def release(self, name):
+        require_terminal(self.spec.config.orchestrator)
         self.free_slot(name)
         terminal = self.terminals[name]
         self.runtime.release_worker(self.spec.config.orchestrator, terminal)
         del self.terminals[name]
         self.contexts.pop(name, None)
-        self.worker_event(name, "released", terminal)
+        if self.state.get("draining", {}).get(name, {}).get("action") == "drain":
+            del self.state["draining"][name]
+        self.save()
+        if not read_decision(self.spec.config):
+            self.prune_slot(name)
         return {"released": name, "terminal": terminal}
 
     def mark_context(self, name, item, evidence):
@@ -316,7 +323,7 @@ class Job:
             raise ValueError(f"{name} and {item} have different roles")
         self.require_quiet(name)
         self.contexts[name] = {"item": item, "evidence": nonempty(evidence, "context evidence")}
-        self.worker_event(name, "context", self.terminals[name], **self.contexts[name])
+        self.save()
         return self.contexts[name]
 
     def require_quiet(self, name):
@@ -333,7 +340,7 @@ class Job:
             raise ValueError(f"Inspect the pending reset for {name} before recording its context")
         self.require_quiet(name)
         self.contexts[name] = {"reset_pending": True, "evidence": nonempty(evidence, "prompt evidence")}
-        self.worker_event(name, "reset requested", self.terminals[name], **self.contexts[name])
+        self.save()
         self.runtime.reset_worker(self.spec.config.orchestrator, self.terminals[name], slot.reset)
         return self.contexts[name]
 

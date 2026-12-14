@@ -150,6 +150,8 @@ class DashboardTests(JobFixture):
         for index in range(5):
             self.manifest["slots"][f"extra-{index}"] = dict(self.manifest["slots"]["coder"])
         job = self.load()
+        for index in range(5):
+            job.bind(f"extra-{index}", f"t{index + 4}")
         view = View()
 
         def render(key=b""):
@@ -194,10 +196,34 @@ class DashboardTests(JobFixture):
         self.assertIn("implement", draw(b"\x1b"))
         self.assertIn("> metrics", draw())
 
+    def test_release_hides_slot_and_closes_reader_without_losing_history(self):
+        self.manifest["slots"]["unused"] = dict(self.manifest["slots"]["coder"])
+        job = self.load()
+        ident = self.verify(job, "design", "designer", str(self.blueprint))
+        view = View()
+        args = {}, "monitoring", "", (100, 24)
+        frame = "\n".join(view.render(job, *args, b"j"))
+        self.assertNotIn("unused", frame)
+        self.assertIn("> designer", frame)
+        view.render(job, *args, b"\r")
+        self.assertTrue(view.inspect)
+        job.release("designer")
+        frame = "\n".join(view.render(self.load(), *args))
+        self.assertFalse(view.inspect)
+        self.assertNotIn("designer", frame)
+        self.assertIn("coder", frame)
+        self.assertNotIn("worker_history", job.state)
+        history = "\n".join(line for line, _ in details(job, "Outcomes", "implement")[0])
+        self.assertIn(ident, history)
+        job.bind("designer", "t4")
+        self.assertIn("designer", "\n".join(view.render(self.load(), *args)))
+        self.assertNotIn(ident, "\n".join(line for line, _ in details(job, "Agents", "designer")[0]))
+
     def test_dynamic_templates_draining_and_revision_hold(self):
         self.manifest["templates"] = {"coder": ["fs-example-worker"]}
         self.manifest["slots"]["coder"]["template"] = "fs-example-worker"
         job = self.load()
+        job.release("coder")
         job.state["draining"] = {"coder": {"action": "replace", "template": "new-worker"}}
         job.state["retired"] = {"designer": True}
         job.verified.update(dict.fromkeys(job.spec.items, {}))
@@ -227,7 +253,7 @@ class DashboardTests(JobFixture):
         self.assertIn("designer", frame)
         self.assertNotIn("  design ", frame)
 
-    def test_reader_prioritizes_saved_work_and_keeps_full_messages_accessible(self):
+    def test_queue_reader_keeps_full_messages_accessible(self):
         job = self.load()
         ident = self.verify(job, "design", "designer", str(self.blueprint))
         view = View()
@@ -235,18 +261,17 @@ class DashboardTests(JobFixture):
         def draw(key=b"", height=60):
             return "\n".join(view.render(job, {}, "monitoring", "", (80, height), key))
 
-        draw(b"j")
+        draw(b"\t")
         page = draw(b"\r")
         for title in ("Decision  /  verified", "Report  /  sent", "Completed and verified",
                       "Action\n  Design the change", "Outcome  /  implement", "Worker: coder",
-                      "Blueprint\n  Shared", "Session history", "Fresh prompt verified"):
+                      "Blueprint\n  Shared"):
             self.assertIn(title, page)
-        self.assertLess(page.index(ident), page.index("Session history"))
+        self.assertNotIn("Session history", page)
         for boilerplate in ("Message ID:", "Required final action:", "Outcome briefs: {"):
             self.assertNotIn(boilerplate, page)
         self.assertIn(ident, draw(b"]", 9).splitlines()[2])
-        self.assertIn("Session history", draw(b"]", 9))
-        self.assertIn(ident, draw(b"[", 9).splitlines()[2])
+        self.assertIn("1-6/", draw(b"[", 9))
         raw = draw(b"r", 100)
         self.assertIn(f"Message ID: {ident}.report", raw)
         self.assertIn("Required final action:", raw)
@@ -260,7 +285,7 @@ class DashboardTests(JobFixture):
         record = job.assignments[ident]
         record["brief"] = "Old brief\n" + "x" * 100
         record["report"]["text"] = "## Findings\n\x1b[2Jok\n```\n# literal\n```"
-        rows, _ = details(job, "Agents", "designer", 32)
+        rows, _ = details(job, "Outcomes", "implement", 32)
         self.assertIn(("  Findings", "1"), rows)
         self.assertIn(("  # literal", "0"), rows)
         self.assertIn(("  Old brief", "0"), rows)
@@ -298,7 +323,11 @@ class DashboardTests(JobFixture):
         self.assertNotIn("queue_run", Job(self.path).state)
 
     def test_terminal_navigation_refresh_recovery_and_restoration(self):
-        self.verify(self.load(), "design", "designer", str(self.blueprint))
+        job = self.load()
+        ident = job.dispatch("design", "designer")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t2"}):
+            job.start(ident)
+            job.report(ident, "Ready for review")
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)

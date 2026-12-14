@@ -1,10 +1,10 @@
 """Template-based staffing operations under the job command lock."""
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
 import re
+import uuid
 
 import team_worktree
 from team_job_spec import token
@@ -42,9 +42,11 @@ def launch_template(job, name, template):
     require_template(job, slot.role, template)
     # A retried launch must recover its existing terminal, even after an interrupted CLI call.
     # A later launch after release must have a distinct name.
-    events = job.state.get("worker_history", {}).get(name, [])
-    generation = sum(event["action"] == "released" for event in events)
-    suffix = hashlib.sha256(f"{job.spec.config.run_id}/{name}/{generation}".encode()).hexdigest()[:8]
+    pending = job.state.setdefault("pending_launch", {})
+    if name not in pending:
+        pending[name] = uuid.uuid4().hex[:8]
+        job.save()
+    suffix = pending[name]
     stem = re.sub(r"[^a-z0-9_-]", "-", name.lower())[:22]
     return job.runtime.launch_worker(job.spec.config.orchestrator, f"{stem}-{suffix}", slot.workspace,
                                      [template], slot.role, template=template)
@@ -54,10 +56,7 @@ def interrupt(job, name):
     """Keep the active assignment until the orchestrator checks the checkpoint."""
     workspace = job.slot(name).workspace
     terminal = job.terminals[name]
-    job.worker_event(name, "interrupt requested", terminal)
-    outcome = job.runtime.interrupt_worker(job.spec.config.orchestrator, terminal, workspace)
-    job.worker_event(name, "interrupt", terminal, evidence=outcome)
-    return outcome
+    return job.runtime.interrupt_worker(job.spec.config.orchestrator, terminal, workspace)
 
 
 def add(job, args):
@@ -113,11 +112,13 @@ def apply_pending(job, name):
     else:
         if name in job.terminals:
             raise ValueError(f"{name} was rebound while removing. Inspect the worker before proceeding")
-        # Retain the slot for history and for eventual managed worktree cleanup.
+        # Keep a retired slot unavailable while its checkout still needs cleanup.
         job.state.setdefault("retired", {})[name] = True
         result = {"retired": name}
     del job.state["draining"][name]
-    job.worker_event(name, "replaced" if template else "retired", old, evidence=template or "")
+    job.save()
+    if not template:
+        job.prune_slot(name)
     return result
 
 
@@ -128,7 +129,9 @@ def execute(job, args):
                               for name, description in job.runtime.templates().items()]}
     if args.action == "show":
         slot = job.slot(args.worker)
-        return {**job.worker_history(args.worker), "template": slot.template, "role": slot.role,
+        return {"worker": args.worker, "terminal": job.terminals.get(args.worker),
+                "active": [ident for ident, record in job.active_status().items() if record["worker"] == args.worker],
+                "template": slot.template, "role": slot.role,
                 "workspace": str(slot.workspace), "pending": job.state.get("draining", {}).get(args.worker),
                 "retired": args.worker in job.state.get("retired", {})}
     if os.environ.get("HC_TERMINAL_ID") != job.spec.config.orchestrator:
@@ -148,7 +151,7 @@ def execute(job, args):
             raise ValueError(f"{name} is already enabled")
         draining.pop(name, None)
         retired.pop(name, None)
-        job.worker_event(name, "enabled", terminal)
+        job.save()
         return {"enabled": name, "terminal": terminal}
     if name in retired:
         raise ValueError(f"{name} is retired. Resume it first")
@@ -169,7 +172,7 @@ def execute(job, args):
     if args.action != "drain" and active and not (args.interrupt or args.drain):
         raise ValueError(f"Use --drain or --interrupt for the active assignment on {name}")
     draining[name] = pending
-    job.worker_event(name, "draining", terminal, evidence=pending.get("template", args.action))
+    job.save()
     if args.action == "drain":
         return {"draining": name, "active": active}
     if active:

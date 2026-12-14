@@ -2,7 +2,9 @@
 
 ## Orchestrator setup
 
-Run `job server start` to start or reuse this job's Herdr terminal. Confirm `ready: true` before dispatch. Tell the user the returned terminal ID and how to inspect it with `hc attach <terminal>`. The orchestrator continues to receive instructions and make decisions. The dashboard only displays this job.
+Run `job server start` to start or reuse this job's Herdr terminal. Every new server, including one reopened for inspection, needs the job's live orchestrator as its Herdr parent. An existing dashboard can outlive its parent. If status reports `parentless`, run `job server shutdown` and then `job server start` while the orchestrator is live.
+
+Confirm `ready: true` before dispatch. Tell the user the returned terminal ID and how to inspect it with `hc attach <terminal>`. The orchestrator continues to receive instructions and make decisions. The dashboard only displays this job.
 
 `job server status` distinguishes a live terminal from active monitoring. If the server exits unexpectedly, run `job server start` when resuming work. Orchestrator dispatch also starts a missing server. A deliberately paused server needs an explicit start. There is no independent restart process while every agent is idle.
 
@@ -10,7 +12,11 @@ Run `job server start` to start or reuse this job's Herdr terminal. Confirm `rea
 
 From a separate console in the same Herdr session, run `job server attach` or `hc attach <terminal>`. Use Up/Down to select an agent or outcome, Tab to switch sections, Enter to inspect and Page Up/Down to scroll. Esc returns to the overview. Detach with `Ctrl+\`.
 
-Progress counts integrated outcomes. Inspect a row for the recorded brief, reports, decisions and evidence. Agent observations refresh on the monitoring interval. Paused dashboards retain the ledger and do not poll agents. Use `job status --full` for dispatch eligibility and `job message <id>` for saved messages.
+The overview hides integrated outcomes and verified legacy items by default. Press `f` to show or hide finished work. Progress always counts the full job. Reopened work reappears automatically, and all agents stay visible.
+
+Agent rows show the local time Herdr reported the current state under `SINCE` and its duration under `ELAPSED`. Durations tick every second. State changes appear at the next monitoring poll. A dash means no usable timestamp is available. Narrow terminals prioritize elapsed time. Paused dashboards retain the ledger and do not poll agents.
+
+Inspect a row for the recorded brief, reports, decisions and evidence. Use `job status --full` for dispatch eligibility and `job message <id>` for saved messages.
 
 ## Stop on completion or a human blocker
 

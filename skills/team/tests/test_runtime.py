@@ -68,7 +68,7 @@ class RuntimeTests(unittest.TestCase):
                     self.runtime.send("t1", "t2", "Implement")
 
     def test_server_and_orchestrator_can_monitor_without_foreground(self):
-        server = terminal("t9", self.project, foreground=None, argv=["--job-file", "job.json"])
+        server = terminal("t9", self.project, foreground=None, parent="t1", argv=["--job-file", "job.json"])
         lead = terminal("t1", self.project, foreground={"cwd": None})
         state = {"terminal": "t9", "outcome": "monitoring", "ready": True}
         with patch("team_runtime.load_state", return_value=state), \
@@ -180,6 +180,26 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(self.runtime.ensure_server(), {"terminal": "t2", "state": "starting", "ready": False})
         self.assertIn(f"{SUPERVISOR_LABEL}=run-1", call.call_args.args[0])
         self.assertNotIn("watchdog-job=run-1", call.call_args.args[0])
+
+    def test_inspection_launch_uses_orchestrator_parent_without_reclaiming_label(self):
+        for decision in ("complete", "blocked"):
+            with self.subTest(decision=decision), patch("team_runtime.read_decision", return_value=decision), \
+                    patch.object(self.runtime, "_server_record", return_value=None), \
+                    patch.object(self.runtime, "terminal", return_value=terminal("t1", self.project)), \
+                    patch.object(self.runtime.client, "call", return_value={"address": "t2"}) as call:
+                self.runtime.ensure_server()
+                call.assert_called_once()
+                argv = call.call_args.args[0]
+                self.assertEqual(argv[argv.index("--parent") + 1], "t1")
+                self.assertIn("--outlive-parent", argv)
+                self.assertNotIn("--no-parent", argv)
+
+    def test_parentless_server_is_not_reused_for_monitoring(self):
+        record = terminal("t9", self.project, parent=None, argv=["--job-file", "job.json"])
+        with patch.object(self.runtime, "_server_record", return_value=record):
+            self.assertFalse(self.runtime.server_status()["ready"])
+            with self.assertRaisesRegex(RuntimeError, "no orchestrator parent"):
+                self.runtime.ensure_server()
 
     def test_server_adopts_unlabeled_legacy_terminal_and_uses_its_snapshot(self):
         watchdog = terminal("t3", self.project, argv=["uv", "run", "--no-project", "/skills/hc_watchdog.py",

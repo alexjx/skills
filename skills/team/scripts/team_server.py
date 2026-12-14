@@ -45,6 +45,8 @@ class DeliveryNotAttempted(RuntimeError):
 class AgentObservation:
     status: str | None
     role: str = "worker"
+    since_ms: int | None = None
+    quiet_status: str | None = dataclasses.field(default=None, compare=False)
 
 
 def present(method, *args):
@@ -455,18 +457,25 @@ class HC:
                 continue
             if ident in snapshot:
                 raise ValueError("Duplicate hc terminal ID")
+            quiet_status = None
             if entry.get("state") == "live":
                 status = entry.get("status")
                 word = status.get("state") if isinstance(status, dict) else status if isinstance(status, str) else None
                 version = (entry.get("created_ms"), entry.get("turn"), entry.get("status_ms"))
                 changed = ident in self.versions and self.versions[ident] != version
                 self.versions[ident] = version
+                since_ms = entry.get("status_ms") if word else None
                 if changed and word in QUIET_STATES:
+                    # Preserve the actual state for display during the monitor's
+                    # one-poll activity signal.
+                    quiet_status = word
                     word = "changed"
             else:
                 self.versions.pop(ident, None)
                 word = "finished" if entry.get("state") == "finished" else None
-            snapshot[ident] = AgentObservation(word, self.observed_role(ident, entry.get("labels")))
+                since_ms = entry.get("finished_ms") if word else None
+            snapshot[ident] = AgentObservation(word, self.observed_role(ident, entry.get("labels")),
+                                               since_ms, quiet_status)
         for ident in self.cfg.agents:
             if ident not in snapshot:
                 role = self.roles.get(ident) or self.observed_role(ident, None)

@@ -525,6 +525,19 @@ class FileTests(unittest.TestCase):
             self.assertEqual(client.snapshot("t9")["t1"], w.AgentObservation("idle", "orchestrator"))
             self.assertEqual(client.snapshot("t9")["t1"], w.AgentObservation("changed", "orchestrator"))
 
+    def test_snapshot_keeps_herdr_status_time_and_actual_quiet_state(self):
+        client = w.HC(self.config)
+        working = {**terminal("t1", self.root, "working"), "status_ms": 12000}
+        idle = {**terminal("t1", self.root), "status_ms": 16000}
+        finished = {**idle, "state": "finished", "finished_ms": 22000}
+        with patch.object(client, "verify_core"), patch.object(
+                client, "list_terminals", side_effect=[[working], [idle], [idle], [finished]]):
+            self.assertEqual(client.snapshot("t9")["t1"].since_ms, 12000)
+            observed = client.snapshot("t9")["t1"]
+            self.assertEqual((observed.status, observed.quiet_status, observed.since_ms), ("changed", "idle", 16000))
+            self.assertEqual(client.snapshot("t9")["t1"].since_ms, 16000)
+            self.assertEqual(client.snapshot("t9")["t1"].since_ms, 22000)
+
     def test_unreadable_or_malformed_plan_not_complete(self):
         w.write_decision(self.config, "complete", "checks passed")
         self.plan.write_bytes(b"\xff")

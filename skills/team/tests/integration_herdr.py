@@ -316,6 +316,7 @@ def run_job_cli(*, combined=False):
     watcher = started["terminal"]
     terminals.append(watcher)
     assert started["ready"], (started, hc("get", watcher), hc("read", "--json", watcher))
+    assert hc("get", watcher)["parent"] == lead
     legacy = JOB_SCRIPT.with_name("hc_job.py")
     assert json.loads(command(["uv", "run", "--no-project", str(legacy), "--job-file", str(manifest),
                                "watchdog", "start"], caller=lead))["terminal"] == watcher
@@ -323,9 +324,18 @@ def run_job_cli(*, combined=False):
     assert job("server", "start")["ready"]
     job("block", "--evidence", "Await human input")
     assert wait_server("blocked")["terminal"] == watcher
+    if combined:
+        assert job("server", "shutdown")["state"] == "finished"
+        blocked = job("server", "start")
+        watcher = blocked["terminal"]
+        terminals.append(watcher)
+        assert blocked["state"] == "blocked" and hc("get", watcher)["parent"] == lead
     job("server", "clear-block")
     assert job("server", "start")["ready"]
     hc("wait", watcher, "--output", "AGENTS", "--timeout", "10")
+    hc("wait", watcher, "--output", "ELAPSED", "--timeout", "10")
+    lead_time = time.strftime("%H:%M:%S", time.localtime(hc("get", lead)["status_ms"] / 1000))
+    hc("wait", watcher, "--output", lead_time, "--timeout", "10")
     hc("keys", watcher, "tab", "enter")
     hc("wait", watcher, "--output", "Acceptance", "--timeout", "10")
     hc("keys", watcher, "esc")
@@ -335,6 +345,7 @@ def run_job_cli(*, combined=False):
         assert restarted["ready"] and restarted["terminal"] != watcher
         watcher = restarted["terminal"]
         terminals.append(watcher)
+        assert hc("get", watcher)["parent"] == lead
     workers = {}
     for role in roles:
         worker = job("launch", role)["terminal"]
@@ -426,12 +437,17 @@ Check that --limit 0 exits with status 2.
     job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
     assert wait_server("complete")["terminal"] == watcher
     assert hc("get", watcher)["state"] == "live"
+    hc("wait", watcher, "--output", "1 hidden", "--timeout", "10")
+    hc("keys", watcher, "f")
+    hc("wait", watcher, "--output", "hide finished", "--timeout", "10")
+    assert "implement" in hc("read", "--json", "--lines", "0", watcher)["text"]
     assert "watchdog-job" not in hc("get", lead)["labels"]
     assert job("server", "shutdown")["state"] == "finished"
     if combined:
         reopened = job("server", "start")
         terminals.append(reopened["terminal"])
         assert reopened["state"] == "complete" and not reopened["ready"]
+        assert hc("get", reopened["terminal"])["parent"] == lead
         assert "watchdog-job" not in hc("get", lead)["labels"]
         assert job("server", "shutdown")["state"] == "finished"
     print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],

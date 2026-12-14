@@ -7,6 +7,7 @@ import select
 import sys
 import termios
 import threading
+import time
 import tty
 import unicodedata
 
@@ -27,22 +28,45 @@ def wrap(text, width):
         yield "".join(line)
 
 
-def overview(job, snapshot):
+def state_times(since_ms, now_ms):
+    if type(since_ms) is not int or not 0 < since_ms <= now_ms:
+        return "-", "-"
+    since = time.strftime("%H:%M:%S", time.localtime(since_ms / 1000))
+    hours, rest = divmod((now_ms - since_ms) // 1000, 3600)
+    minutes, seconds = divmod(rest, 60)
+    elapsed = f"{hours:02}:{minutes:02}:{seconds:02}" if hours < 100 else f"{hours // 24}d {hours % 24:02}h"
+    return since, elapsed
+
+
+def agent_columns(width, role, terminal, state, since, elapsed, work):
+    identity = f"{role:<13} {terminal:<6} " if width >= 72 else ""
+    timing = f"{since:<8}  " if width >= 44 else ""
+    return f"{identity}{state:<9} {timing}{elapsed:<8}  {work}".rstrip()
+
+
+def overview(job, snapshot, *, show_finished=False, width=80):
     active = job.active_status()
     # No extra live queries for dispatch eligibility. Display just the pending stage.
     progress, stages = job.progress({"active": active, "ready": {}, "local": []})
     unit = "integrated" if job.spec.outcomes else "verified"
     summary = f"{progress} {unit}    {len(active)} active    {len(job.blocked)} blocked"
+    finished = len(job.spec.outcomes) - len(stages) if job.spec.outcomes else len(job.verified)
+    if finished and not show_finished:
+        summary += f"    {finished} hidden"
     rows = []
+    now_ms = time.time_ns() // 1_000_000
     for name, slot in job.spec.slots.items():
         terminal = job.terminals.get(name)
         state = "unbound" if not terminal else "unknown"
-        if terminal in snapshot:
-            state = snapshot[terminal].status or "unknown"
+        observation = snapshot.get(terminal)
+        if observation:
+            state = observation.quiet_status or observation.status or "unknown"
+        since, elapsed = state_times(observation.since_ms if observation else None, now_ms)
         work = ", ".join(r["item"] for r in active.values() if r["worker"] == name)
-        rows.append(("Agents", name, f"{slot.role:<13} {terminal or '-':<6} {state:<10} {work}"))
+        label = agent_columns(width, slot.role, terminal or "-", state, since, elapsed, work)
+        rows.append(("Agents", name, label))
     if job.spec.outcomes:
-        for name in job.spec.outcomes:
+        for name in (job.spec.outcomes if show_finished else stages):
             stage, state = stages.get(name, ("integrated", ""))
             label = stage.replace("_", " ")
             if state and state != "pending":
@@ -52,6 +76,8 @@ def overview(job, snapshot):
             rows.append(("Outcomes", name, label))
     else:
         for name in job.spec.items:
+            if not show_finished and name in job.verified:
+                continue
             state = "verified" if name in job.verified else "pending"
             if name in job.blocked:
                 state = "blocked"
@@ -111,6 +137,8 @@ def details(job, section, name):
 class View:
     def __init__(self):
         self.selected = 0
+        self.selection = None
+        self.show_finished = False
         self.inspect = False
         self.offset = 0
         self.page = None
@@ -119,14 +147,24 @@ class View:
     def render(self, job, snapshot, status, notice, size, key=b""):
         width, height = max(2, size[0] - 1), max(1, size[1])
         available = max(1, height - 4)
-        summary, rows = overview(job, snapshot)
-        self.selected = min(self.selected, len(rows) - 1)
         move = {b"j": 1, b"k": -1, b"\x1b[B": 1, b"\x1b[A": -1,
                 b"\x1b[6~": available, b"\x1b[5~": -available}.get(key, 0)
         if key in (b"\r", b"\n"):
             self.inspect = True
         elif key in (b"\x1b", b"q"):
             self.inspect, self.offset = False, 0
+        elif key == b"f" and not self.inspect:
+            self.show_finished = not self.show_finished
+        # Follow the same work across refreshes, even if it finishes while open.
+        summary, rows = overview(job, snapshot, show_finished=self.show_finished or self.inspect, width=width)
+        selected = next((i for i, row in enumerate(rows) if row[:2] == self.selection), None)
+        if selected is not None:
+            self.selected = selected
+        elif self.selection is not None:
+            if self.inspect:
+                self.inspect, self.offset = False, 0
+                summary, rows = overview(job, snapshot, show_finished=self.show_finished, width=width)
+            self.selected = min(self.selected, len(rows) - 1)
         if self.inspect:
             section, name, label = rows[self.selected]
             summary = f"{name}  /  {label}"
@@ -146,15 +184,30 @@ class View:
             self.selected = max(0, min(self.selected + move, len(rows) - 1))
             body = []
             section = None
+            # IDs are ASCII. Size each section across all its filtered rows so
+            # scrolling never moves the status column. Leave room for the status.
+            widths = {}
+            header = agent_columns(width, "ROLE", "TERM", "STATE", "SINCE", "ELAPSED", "WORK")
+            reserves = {"Agents": header.index("ELAPSED") + 8, "Outcomes": min(26, width // 2), "Items": 8}
+            for group, name, _ in rows:
+                limit = max(6, width - 4 - reserves[group])
+                widths[group] = min(limit, max(widths.get(group, 16), len(name)))
             for i, (group, name, label) in enumerate(rows):
                 if group != section:
-                    body.append(group.upper())
+                    title = group.upper()
+                    if group == "Agents":
+                        title = f"{title:<{widths[group] + 4}}{header}"
+                    body.append(title)
                     section = group
                 if self.selected == i:
                     cursor = len(body)
-                body.append(f"{'>' if self.selected == i else ' '} {name:<16}  {label}")
+                column = widths[group]
+                display = name if len(name) <= column else name[:column - 1] + "…"
+                body.append(f"{'>' if self.selected == i else ' '} {display:<{column}}  {label}")
             start = max(0, min(cursor - available // 2, len(body) - available))
-            footer = "Up/Down move   Tab section   Enter inspect   Ctrl+\\ detach"
+            toggle = "hide finished" if self.show_finished else "show finished"
+            footer = f"f {toggle}   Up/Down move   Tab section   Enter inspect"
+        self.selection = rows[self.selected][:2]
         lines = [f"Team Server   {job.spec.job_id}   /   {status}", summary,
                  *body[start:start + available]]
         lines.extend([""] * (height - len(lines) - 2))
@@ -211,7 +264,7 @@ class Dashboard:
         from team_job import Job, state_path
         view = View()
         paths = self.path, state_path(self.path)
-        valid = previous = shown = None
+        valid = previous = shown = shown_size = None
         lines = []
         key = b""
         while not self.stop.is_set():
@@ -222,7 +275,8 @@ class Dashboard:
                 revision = tuple((stat.st_ino, stat.st_mtime_ns) for stat in (p.stat() for p in paths))
                 if revision != valid:
                     job = Job(self.path)
-                frame = revision, size, observation, self.message
+                tick = int(time.time()) if observation[0] else None
+                frame = revision, size, observation, tick, self.message
                 if key or frame != previous:
                     lines = view.render(job, *observation, frame[-1], size, key)
                     previous, valid = frame, revision
@@ -230,17 +284,19 @@ class Dashboard:
                 # An editor can temporarily leave a partial manifest. Keep the last good frame.
                 lines = ["Team Server   Waiting for readable job data", *lines[1:]]
                 previous = valid = None
-            if lines != shown:
-                output = ["\x1b[H\x1b[2J"]
+            if lines != shown or size != shown_size:
+                # Keep the clock ticking without clearing the whole terminal.
+                full = size != shown_size
+                output = ["\x1b[H\x1b[2J"] if full else []
                 for i, text in enumerate(lines):
-                    if not text:
+                    if not full and i < len(shown) and text == shown[i]:
                         continue
                     style = "1;36" if i == 0 else "0"
                     if not view.inspect and text.startswith("> "):
                         style = "7"
-                    output.append(f"\x1b[{i + 1};1H\x1b[{style}m{text}\x1b[0m")
+                    output.append(f"\x1b[{i + 1};1H\x1b[2K\x1b[{style}m{text}\x1b[0m")
                 os.write(target, "".join(output).encode("utf-8", "replace"))
-                shown = lines
+                shown, shown_size = lines, size
             if select.select([source], [], [], 0.3)[0]:
                 key = os.read(source, 1)
                 if not key:

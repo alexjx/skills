@@ -272,6 +272,8 @@ class Runtime:
         self._server_directory(record)
         starting = {"terminal": ident, "state": "starting", "ready": False}
         if "--job-file" in record["argv"]:
+            if record.get("parent") != self.cfg.orchestrator:
+                return {**starting, "state": "parentless"}
             state = load_state(self.cfg)
             if state.get("terminal") != ident:
                 return starting
@@ -299,17 +301,13 @@ class Runtime:
         existing = self._server_record()
         decision = read_decision(self.cfg)
         active = existing is not None and existing["state"] == "live"
+        if active and "--job-file" in existing["argv"] and existing.get("parent") != self.cfg.orchestrator:
+            raise RuntimeError("Team Server has no orchestrator parent. Run server shutdown, then server start")
         if decision and active:
             return self._server_status(existing)
         sender = self.cfg.orchestrator
-        if decision and self.cfg.cwd_prefix:
-            # Inspect a finished job without reclaiming its orchestrator.
-            directory = self.cfg.cwd_prefix
-            parent = ["--no-parent"]
-        else:
-            orchestrator = self.terminal(sender)
-            directory = self.client.live_directory(orchestrator, sender)
-            parent = ["--parent", sender, "--outlive-parent"]
+        orchestrator = self.terminal(sender)
+        directory = self.client.live_directory(orchestrator, sender)
         self._check_scope(directory)
         if not active:
             # A legacy launch can hold this lock even if its command is hidden by a shell wrapper.
@@ -326,11 +324,11 @@ class Runtime:
         if not self.job_file:
             raise ValueError("A job manifest is required to start a Team Server")
         name = "team-" + hashlib.sha256(str(self.config_path).encode()).hexdigest()[:16]
-        result = self.client.call(["run", "--bg", "--json", *parent, "--no-notify",
+        result = self.client.call(["run", "--bg", "--json", "--parent", sender, "--outlive-parent", "--no-notify",
                                    "--cwd", str(directory), "--name", name,
                                    "--label", f"{SUPERVISOR_LABEL}={self.cfg.run_id}", "--", "uv", "run",
                                    "--no-project", str(SERVER_SCRIPT), "run", "--config", str(self.config_path),
-                                   "--job-file", str(self.job_file)], caller=None if decision else sender)
+                                   "--job-file", str(self.job_file)], caller=sender)
         ident = self._launch_address(result)
         # PTY foreground metadata and the initial snapshot can arrive after hc run returns.
         return {"terminal": ident, "state": "starting", "ready": False}

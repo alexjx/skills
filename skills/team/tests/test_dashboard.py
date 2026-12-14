@@ -96,13 +96,13 @@ class DashboardTests(JobFixture):
         self.assertIn("1 hidden", summary)
         self.assertTrue(all(group == "Agents" for group, _, _ in rows))
         self.assertEqual(overview(job, snap, show_finished=True)[1][-1][-1], "integrated")
-        history = "\n".join(details(job, "Outcomes", "implement"))
+        history = "\n".join(line for line, _ in details(job, "Outcomes", "implement")[0])
         for evidence in ["Candidate abc ready", "Checked rollback", "Integrated abc", "Evict cached reads"]:
             self.assertIn(evidence, history)
         job.reopen("implement", "New requirements")
         self.assertIn("0/1 integrated", overview(job, snap)[0])
         self.assertEqual(overview(job, snap)[1][-1][1], "implement")
-        history = "\n".join(details(job, "Outcomes", "implement"))
+        history = "\n".join(line for line, _ in details(job, "Outcomes", "implement")[0])
         self.assertIn("New requirements", history)
         self.assertIn("previously verified  abc", history)
 
@@ -135,6 +135,46 @@ class DashboardTests(JobFixture):
         self.assertIn("101 hidden", render(b"\x1b"))
         self.assertIn("task-0 ", render(b"f"))
 
+    def test_reader_prioritizes_saved_work_and_keeps_full_messages_accessible(self):
+        job = self.load()
+        ident = self.verify(job, "design", "designer", str(self.blueprint))
+        view = View()
+
+        def draw(key=b"", height=60):
+            return "\n".join(view.render(job, {}, "monitoring", "", (80, height), key))
+
+        draw(b"j")
+        page = draw(b"\r")
+        for title in ("Decision  /  verified", "Report  /  sent", "Completed and verified",
+                      "Action\n  Design the change", "Outcome  /  implement", "Worker: coder",
+                      "Blueprint\n  Shared", "Session history", "Fresh prompt verified"):
+            self.assertIn(title, page)
+        self.assertLess(page.index(ident), page.index("Session history"))
+        for boilerplate in ("Message ID:", "Required final action:", "Outcome briefs: {"):
+            self.assertNotIn(boilerplate, page)
+        self.assertIn(ident, draw(b"]", 9).splitlines()[2])
+        self.assertIn("Session history", draw(b"]", 9))
+        self.assertIn(ident, draw(b"[", 9).splitlines()[2])
+        raw = draw(b"r", 100)
+        self.assertIn(f"Message ID: {ident}.report", raw)
+        self.assertIn("Required final action:", raw)
+        self.assertEqual(draw(b"r"), page)
+
+    def test_reader_wraps_prose_and_preserves_unrecognized_messages(self):
+        self.assertEqual(list(wrap("Check the result", 12, words=True)), ["Check the", "result"])
+        self.assertEqual(list(wrap("a 中英文", 4, words=True)), ["a", "中英", "文"])
+        job = self.load()
+        ident = self.verify(job, "design", "designer", str(self.blueprint))
+        record = job.assignments[ident]
+        record["brief"] = "Old brief\n" + "x" * 100
+        record["report"]["text"] = "## Findings\n\x1b[2Jok\n```\n# literal\n```"
+        rows, _ = details(job, "Agents", "designer", 32)
+        self.assertIn(("  Findings", "1"), rows)
+        self.assertIn(("  # literal", "0"), rows)
+        self.assertIn(("  Old brief", "0"), rows)
+        self.assertTrue(all(len(line) <= 32 and "\x1b" not in line for line, _ in rows))
+        self.assertEqual(sum(line.count("x") for line, _ in rows if line.startswith("  xxx")), 100)
+
     def test_inspector_scroll_resize_and_escape(self):
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
@@ -152,6 +192,7 @@ class DashboardTests(JobFixture):
         self.assertNotIn("\x1b", "".join(wrap("x\x1b]52;dangerous\a", 8)))
 
     def test_terminal_navigation_refresh_recovery_and_restoration(self):
+        self.verify(self.load(), "design", "designer", str(self.blueprint))
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -177,6 +218,12 @@ class DashboardTests(JobFixture):
             os.write(master, b"f")
             expect(b"f hide finished")
             self.assertFalse(termios.tcgetattr(slave)[3] & termios.ISIG)
+            os.write(master, b"j\r")
+            expect(b"\x1b[1mReport  /  sent")
+            os.write(master, b"r")
+            expect(b"Message ID:")
+            os.write(master, b"q")
+            expect(b"Enter inspect")
             os.write(master, b"\t\r")
             expect(b"Acceptance")
             ledger.write_text("{")

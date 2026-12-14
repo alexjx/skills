@@ -16,7 +16,7 @@ The overview hides integrated outcomes and verified legacy items by default. Pre
 
 Agent rows show the local time Herdr reported the current state under `SINCE` and its duration under `ELAPSED`. Durations tick every second. State changes appear at the next monitoring poll. A dash means no usable timestamp is available. Narrow terminals prioritize elapsed time. Paused dashboards retain the ledger and do not poll agents.
 
-Inspect a row for the recorded brief, reports, decisions and evidence. Use `job status --full` for dispatch eligibility and `job message <id>` for saved messages.
+The inspector shows the newest assignment first, with decisions, reports and the saved brief above older session events. Press `]` for the next section and `[` for the previous one. Press `r` to switch between the reader and raw messages, including protocol headers, setup instructions and reply commands. Use `job status --full` for dispatch eligibility and `job message <id>` for saved messages.
 
 ## Stop on completion or a human blocker
 

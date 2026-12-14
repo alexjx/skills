@@ -87,13 +87,15 @@ class DashboardTests(JobFixture):
             def draw(key=b""):
                 lines = view.render(job, snapshot, "blocked", "", (width, 24), key)
                 colored = [paint(line, style) for line, style in zip(lines, view.styles)]
+                self.assertFalse(any("\x1b[7m" in line for line in colored))
+                self.assertEqual(sum(line.startswith("> ") for line in lines), 0 if view.inspect else 1)
                 self.assertEqual([re.sub(r"\x1b\[[0-9;]+m", "", line) for line in colored], lines)
                 return "\n".join(colored)
 
             frame = draw()
-            self.assertIn("\x1b[1;32mdone\x1b[0;7m", frame)
+            self.assertIn("\x1b[1;32mdone\x1b[0m", frame)
             self.assertIn("\x1b[1;36mworking\x1b[0m", frame)
-            self.assertIn("\x1b[1;33mwaiting\x1b[0;7m", draw(b"\t"))
+            self.assertIn("\x1b[1;33mwaiting\x1b[0m", draw(b"\t"))
             if width >= 54:
                 self.assertIn("\x1b[1;31mblocked\x1b[0;1;36m", frame)
                 self.assertIn("\x1b[1;33mwaiting\x1b[0;1m", draw(b"\r"))

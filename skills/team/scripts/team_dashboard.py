@@ -407,7 +407,7 @@ class View:
         for name in list(agents)[self.roster.start:self.roster.start + roster_height]:
             selected = not self.on_queue and self.roster.name == name
             prefix = f"{'> ' if selected else '  '}{column(name, agent_width)}  "
-            rows.append(agents[name].row(prefix, "7" if selected else "0"))
+            rows.append(agents[name].row(prefix, "0"))
 
         start = self.queue.start
         visible = tasks[start:start + page]
@@ -427,7 +427,7 @@ class View:
             name = column(row["item"], name_width)
             label = queue_columns(width, worker_width, row["state"], row["worker"], row["reason"])
             prefix = f"{'> ' if selected else '  '}{name}  "
-            rows.append(StateLabel(label, row["state"]).row(prefix, "7" if selected else "0"))
+            rows.append(StateLabel(label, row["state"]).row(prefix, "0"))
         if not tasks:
             empty = "No matching tasks" if self.query else "No unfinished tasks" if finished else "Queue empty"
             rows.append((f"  {empty}", "0"))

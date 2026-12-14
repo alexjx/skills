@@ -127,7 +127,9 @@ class WorktreeTests(JobFixture):
         with self.assertRaisesRegex(ValueError, "moved"):
             manage(job, "remove", "coder")
         self.git(self.project, "worktree", "move", moved, self.tree)
-        job.decide("blocked", "Need help")
+        job.block_stage("design", "Missing customer schema", "No contract in the supplied fixtures")
+        job.decide("blocked", "Supply the schema", prerequisites="Checked repository and fixtures",
+                   alternatives="The required contract belongs to the customer")
         with self.assertRaisesRegex(ValueError, "blocked"):
             manage(self.load(), "remove", "coder")
         self.assertTrue(self.tree.exists())

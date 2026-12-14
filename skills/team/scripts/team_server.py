@@ -233,10 +233,12 @@ def checked_plan(path):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_decision(cfg, outcome, evidence):
+def write_decision(cfg, outcome, evidence, *, review=None):
     if not isinstance(evidence, str) or not evidence.strip():
         raise ValueError("Nonempty decision evidence is required")
     decision = {"run_id": cfg.run_id, "status": outcome, "evidence": evidence.strip()}
+    if review is not None:
+        decision["review"] = review
     if outcome == "complete":
         decision["plan_sha256"] = checked_plan(cfg.plan)
     atomic_json(cfg.completion, decision)
@@ -566,10 +568,8 @@ def work_blocked(job):
     """An explicit stage block silences steering only if it stops all remaining work."""
     if not job.blocked or job.active() or job.state.get("revisions"):
         return False
-    # In a DAG, any unfinished branch independent of the blockers has a runnable root.
-    return not any(ident not in job.verified and ident not in job.blocked
-                   and all(dep in job.verified for dep in item.depends_on)
-                   for ident, item in job.spec.items.items())
+    roots = job.dependency_roots()
+    return bool(roots) and all(ident in job.blocked for ident in roots)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -734,7 +734,8 @@ class Engine:
                 f"Before dispatching more work or making a final job decision, reconcile every worker "
                 f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
                 "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
-                "handoffs pending. Dispatch any remaining eligible work. If the job is complete, verify it "
+                "handoffs pending. Investigate worker blockers, schedule in-scope prerequisites and update "
+                "dependencies. Dispatch remaining eligible work. If the job is complete, verify it "
                 "and record the decision. See Wait for messages in the team skill.")
         if steering.hint:
             body = steering.hint + "\n\n" + body

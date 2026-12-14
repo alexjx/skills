@@ -3,11 +3,20 @@ import json
 from pathlib import Path
 
 from team_job_spec import OUTCOME_VERSION, nonempty, read_list, token, unique_object
-from team_protocol import scoped_blueprint, validate_blueprint
+from team_protocol import parse_message, scoped_blueprint, validate_blueprint
 from team_server import QUIET_STATES
 
 
-ORDER = ("reported", "working", "ready", "blocked", "suspended", "waiting", "verified", "integrated")
+ORDER = ("reported", "working", "ready", "blocked", "suspended", "waiting", "verified", "deferred", "integrated")
+
+
+def deferred_reason(job, item_id):
+    """Hold the outcome's stages and shared integration, leaving its design available."""
+    for name, reason in job.state.get("deferred", {}).items():
+        outcome = job.spec.outcomes.get(name)
+        if outcome and item_id != outcome.design and item_id in outcome.stages.values():
+            return f"Deferred {name}: {reason}"
+    return None
 
 
 def saved_assignment(job, item):
@@ -21,6 +30,8 @@ def assignment_state(record):
         kind = "report" if report else "assignment"
         return "working", f"Reconcile {kind} delivery: {delivery}"
     if report:
+        if parse_message(report["text"]).body.lstrip().startswith("BLOCKED"):
+            return "reported", "Investigate missing prerequisites and alternatives"
         return "reported", "Awaiting verification"
     return "working", "In progress" if record.get("started") else "Awaiting start"
 
@@ -88,6 +99,8 @@ def queue(job, snapshot):
         eligible = []
         if reason := job.suspended(name):
             state = "suspended"
+        elif reason := job.state.get("deferred", {}).get(name):
+            state = "deferred"
         elif record:
             state, reason = assignment_state(record)
         elif name in job.verified:
@@ -97,8 +110,13 @@ def queue(job, snapshot):
                 if reason := job.suspended(stage):
                     state = "suspended"
                     break
-                if stage in job.blocked or stage not in job.verified or stage in assignments:
-                    reason = f"Blocked at {stage}: {job.blocked[stage]}" if stage in job.blocked else f"Awaiting {stage}"
+                if reason := deferred_reason(job, stage):
+                    break
+                if stage in job.blocked:
+                    state, reason = "blocked", f"Blocked at {stage}: {job.blocked[stage]}"
+                    break
+                if stage not in job.verified or stage in assignments:
+                    reason = f"Awaiting {stage}"
                     break
             else:
                 state, reason = "integrated", "Integrated"
@@ -130,6 +148,11 @@ def register(commands):
     move = actions.add_parser("move", help="Change priority without changing dependencies")
     move.add_argument("item")
     move.add_argument("--before", required=True)
+    defer = actions.add_parser("defer", help="Postpone an outcome at the user's request")
+    defer.add_argument("item")
+    defer.add_argument("--reason", required=True, help="Record the user's instruction")
+    resume = actions.add_parser("resume", help="Restore a user-deferred outcome to the queue")
+    resume.add_argument("item")
     remove = actions.add_parser("remove", help="Withdraw a task and retain its history")
     remove.add_argument("item")
     remove.add_argument("--reason", required=True)
@@ -169,6 +192,10 @@ def check_change(job, name, action):
     affected = set(stages.values()) - {stages["design"]}
     if any(record["item"] in affected for record in job.active()):
         raise ValueError(f"Reconcile active assignments for {name} first")
+    if action in {"defer", "resume"}:
+        if stages["integration"] in job.verified:
+            raise ValueError(f"Already integrated: {name}")
+        return
     if blocked := sorted(affected & job.blocked.keys()):
         raise ValueError("Reopen blocked stages first: " + ", ".join(blocked))
     if action == "remove":
@@ -205,6 +232,16 @@ def execute(job, args):
     else:
         check_change(job, name, args.action)
 
+    if args.action in {"defer", "resume"}:
+        job.require_open_job()
+        if args.action == "defer":
+            reason = nonempty(args.reason, "User deferral reason")
+            job.state.setdefault("deferred", {})[name] = reason
+        elif not job.state.get("deferred", {}).pop(name, None):
+            raise ValueError(f"{name} is not deferred")
+        job.save()
+        return {"action": args.action, "item": name}
+
     def edit(raw):
         outcomes = raw["outcomes"]
         if args.action == "remove":
@@ -227,6 +264,8 @@ def execute(job, args):
             outcomes[name] = brief
 
     job.update_manifest(edit)
+    if args.action == "remove" and job.state.get("deferred", {}).pop(name, None):
+        job.save()
     if args.action == "add":
         job.scaffold()
     if args.action != "move":

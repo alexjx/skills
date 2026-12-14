@@ -342,6 +342,8 @@ class Job:
         slot = self.spec.slots[worker]
         if reason := self.suspended(item_id):
             return reason
+        if reason := team_queue.deferred_reason(self, item_id):
+            return reason
         if worker in self.state.get("draining", {}) or worker in self.state.get("retired", {}):
             return "worker is draining or retired"
         if item.role != slot.role:
@@ -545,7 +547,7 @@ class Job:
                 raise ValueError(f"Review of {name} must identify the exact candidate revision {candidate}")
         return artifact
 
-    def resolve(self, ident, decision, evidence, artifact, recovered, progress):
+    def resolve(self, ident, decision, evidence, artifact, recovered, progress, *, prerequisites=None):
         self.require_orchestrator_guides()
         record = self.assignments[ident]
         if "resolution" in record:
@@ -567,13 +569,15 @@ class Job:
                 artifact = blueprint["path"]
         resolution = {"decision": decision, "evidence": nonempty(evidence, "resolution evidence"),
                       "artifact": artifact, "progress": progress or decision == "verified"}
+        if decision == "blocked":
+            resolution["prerequisites"] = nonempty(prerequisites, "prerequisite investigation (--prerequisites)")
         record["resolution"] = resolution
         if blueprint is not None:
             record["blueprint"] = blueprint
         if decision == "verified":
             self.verified[item_id] = {**resolution, "assignment": ident}
         elif decision == "blocked":
-            self.blocked[item_id] = resolution["evidence"]
+            self.record_block(item_id, evidence, resolution["prerequisites"])
         self.save()
         return self.resolution_result(item_id, resolution)
 
@@ -583,6 +587,7 @@ class Job:
             # Dependency readiness only. Dispatch checks live worker availability.
             result["unlocked"] = [ident for ident, item in self.spec.items.items()
                                   if item_id in item.depends_on and ident not in self.blocked and not self.suspended(ident)
+                                  and not team_queue.deferred_reason(self, ident)
                                   and all(dep in self.verified for dep in item.depends_on)]
         return result
 
@@ -608,6 +613,8 @@ class Job:
         self.require_orchestrator_guides()
         item = self.spec.items[item_id]
         if reason := self.suspended(item_id):
+            raise ValueError(reason)
+        if reason := team_queue.deferred_reason(self, item_id):
             raise ValueError(reason)
         if item.role != role or not self.spec.local(item):
             raise ValueError(f"Only the orchestrator designated as {role} can record this local stage")
@@ -691,8 +698,9 @@ class Job:
         self.spec.items[item_id]
         evidence = nonempty(evidence, "reopening evidence")
         affected = self.affected(item_id)
-        if item_id in self.state.get("revisions", {}):
+        if item_id in self.state.get("revisions", {}) or item_id in self.blocked:
             self.require_orchestrator_guides()
+            self.require_open_job()
         if any(record["item"] in affected for record in self.active()):
             raise ValueError("Resolve active assignments for affected items first")
         for ident in affected:
@@ -700,6 +708,7 @@ class Job:
         if revision := self.state.get("revisions", {}).pop(item_id, None):
             self.state.setdefault("revision_history", []).append({"design": item_id, **revision, "evidence": evidence})
         self.blocked.pop(item_id, None)
+        self.state.get("block_checks", {}).pop(item_id, None)
         self.state.setdefault("reopened", {})[item_id] = evidence
         self.save()
         return {"reopened": sorted(affected), "evidence": evidence}
@@ -794,6 +803,9 @@ class Job:
                 continue
             if ident in self.verified or ident in self.blocked:
                 continue
+            if reason := team_queue.deferred_reason(self, ident):
+                waiting[ident] = {"deferred": reason}
+                continue
             if self.spec.local(item):
                 if reason := self.local_wait(item):
                     waiting[ident] = {"local": reason}
@@ -818,6 +830,7 @@ class Job:
                 ident = record["item"]
                 stalled[ident] = 0 if resolution["progress"] else stalled.get(ident, 0) + 1
         return {**summary, "queue": team_queue.queue_summary(self, self.queue(observations)),
+                "deferred": self.state.get("deferred", {}),
                 "revisions": self.state.get("revisions", {}), "ready": ready, "local": local,
                 "waiting": waiting, "verified": self.verified, "blocked": self.blocked,
                 "workers": {name: {"terminal": terminal, "context": self.contexts.get(name),
@@ -846,14 +859,16 @@ class Job:
                     break
                 if ident in self.verified:
                     continue
-                if ident in self.blocked:
+                if team_queue.deferred_reason(self, ident):
+                    state = "deferred"
+                elif ident in self.blocked:
                     state = "blocked"
                 elif ident in active:
                     state = "reported" if active[ident]["report"] in {"sent", "observed"} else "active"
                 elif ident in status["ready"] or ident in status["local"]:
                     state = "ready"
                 else:
-                    state = "pending"
+                    state = "waiting"
                 stages[name] = [stage, state]
                 break
         counts = status["queue"]
@@ -873,6 +888,7 @@ class Job:
                     switches[ident] = worker
                     break
         return {"progress": progress, "queue": status["queue"], **({"outcomes": stages} if stages else {}),
+                **({"deferred": status["deferred"]} if status.get("deferred") else {}),
                 **({"revisions": status["revisions"]} if status.get("revisions") else {}),
                 **({"draining": status["draining"]} if status.get("draining") else {}),
                 **({"check_context": switches} if switches else {}),
@@ -887,6 +903,8 @@ class Job:
         result = {"item": ident, "action": item.action, "context": item.context, "done_when": item.done_when,
                   "dependencies": {dep: self.verified.get(dep) for dep in item.depends_on},
                   "verified": self.verified.get(ident), "blocked": self.blocked.get(ident)}
+        if ident in self.blocked:
+            result["block_check"] = self.state.get("block_checks", {}).get(ident)
         if item.role == "designer" and (briefs := self.design_briefs(ident)):
             result["briefs"] = briefs
         if outcome:
@@ -895,7 +913,46 @@ class Job:
                 result["blueprints"] = self.blueprints(ident)
         return result
 
-    def decide(self, outcome, evidence):
+    def dependency_roots(self):
+        """Unfinished stages that need no other scheduled work, regardless of staffing."""
+        return [ident for ident, item in self.spec.items.items()
+                if ident not in self.verified and not team_queue.deferred_reason(self, ident)
+                and all(dep in self.verified for dep in item.depends_on)]
+
+    def record_block(self, ident, evidence, prerequisites):
+        self.blocked[ident] = evidence
+        self.state.setdefault("block_checks", {})[ident] = prerequisites
+
+    def block_stage(self, ident, evidence, prerequisites):
+        self.require_orchestrator_guides()
+        self.require_open_job()
+        if any(record["item"] == ident for record in self.active()):
+            raise ValueError("Reconcile the active assignment with job resolve first")
+        if ident not in self.dependency_roots() or self.suspended(ident):
+            raise ValueError(f"Only an unfinished, dependency-ready stage can be blocked: {ident}")
+        self.record_block(ident, nonempty(evidence, "external input"),
+                          nonempty(prerequisites, "prerequisite investigation"))
+        self.save()
+        return {"item": ident, "blocked": evidence}
+
+    def block_review(self, prerequisites, alternatives):
+        self.require_orchestrator_guides()
+        self.lint()
+        if self.active():
+            raise ValueError("Reconcile active assignments and reports before blocking the job")
+        if self.state.get("revisions"):
+            raise ValueError("Resolve pending design revisions before blocking the job")
+        roots = self.dependency_roots()
+        if not roots:
+            raise ValueError("No external blocker established. Stop the queue if work was deferred")
+        if independent := [ident for ident in roots if ident not in self.blocked]:
+            raise ValueError("Investigate prerequisites or advance independent stages before blocking: "
+                             + ", ".join(independent))
+        return {"prerequisites": nonempty(prerequisites, "prerequisite investigation"),
+                "alternatives": nonempty(alternatives, "authorized alternatives"),
+                "stages": {ident: self.blocked[ident] for ident in roots}}
+
+    def decide(self, outcome, evidence, *, prerequisites=None, alternatives=None):
         require_terminal(self.spec.config.orchestrator)
         previous = read_decision(self.spec.config)
         if previous and previous != outcome:
@@ -912,7 +969,8 @@ class Job:
                     or self.spec.items.keys() - self.verified.keys()):
                 raise ValueError("Verify all job items and resolve active assignments before completion")
             team_worktree.require_clean(self)
-        write_decision(self.spec.config, outcome, evidence)
+        review = self.block_review(prerequisites, alternatives) if outcome == "blocked" else None
+        write_decision(self.spec.config, outcome, evidence, review=review)
         self.set_queue_running(False)
         return {"decision": outcome}
 
@@ -1002,6 +1060,7 @@ def parser():
     resolve.add_argument("decision", choices=["verified", "retry", "blocked"])
     resolve.add_argument("--evidence", required=True)
     resolve.add_argument("--artifact")
+    resolve.add_argument("--prerequisites", help="Required for blocked. Explain why the team cannot supply the input")
     resolve.add_argument("--recovered", action="store_true", help="Use a verified checkpoint instead of a delivered report")
     resolve.add_argument("--progress", action="store_true", help="Record verified progress on an unresolved item")
     for action in ("record-blueprint", "record-review"):
@@ -1012,8 +1071,15 @@ def parser():
     reopen = commands.add_parser("reopen", help="Reopen an item and invalidate dependent evidence")
     reopen.add_argument("item")
     reopen.add_argument("--evidence", required=True)
-    for action in ("complete", "block"):
-        commands.add_parser(action).add_argument("--evidence", required=True)
+    stage = commands.add_parser("stage-block", help="Record an external input needed by one unassigned stage")
+    stage.add_argument("item")
+    stage.add_argument("--evidence", required=True)
+    stage.add_argument("--prerequisites", required=True, help="Explain why the team cannot supply the input")
+    commands.add_parser("complete").add_argument("--evidence", required=True)
+    block = commands.add_parser("block", help="Document why every remaining branch needs external input")
+    block.add_argument("--evidence", required=True, help="Specific external input or human decision needed")
+    block.add_argument("--prerequisites", required=True, help="Missing capabilities investigated and findings")
+    block.add_argument("--alternatives", required=True, help="Why no authorized approach can advance the job")
     return cli
 
 
@@ -1082,15 +1148,21 @@ def execute(job, args):
         case "delivery":
             return job.recover_delivery(args.message_id, args.disposition, args.evidence)
         case "resolve":
-            return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress)
+            return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress,
+                               prerequisites=args.prerequisites)
         case "record-review":
             return job.record_local(args.item, args.artifact, args.evidence, "reviewer")
         case "record-blueprint":
             return job.record_blueprint(args.item, args.artifact, args.evidence)
         case "reopen":
             return job.reopen(args.item, args.evidence)
-        case "complete" | "block":
-            return job.decide({"complete": "complete", "block": "blocked"}[args.command], args.evidence)
+        case "stage-block":
+            return job.block_stage(args.item, args.evidence, args.prerequisites)
+        case "block":
+            return job.decide("blocked", args.evidence, prerequisites=args.prerequisites,
+                              alternatives=args.alternatives)
+        case "complete":
+            return job.decide("complete", args.evidence)
 
 
 def main():

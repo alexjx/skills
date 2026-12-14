@@ -268,7 +268,7 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         "",
         f"Required final action: Write a concise outcome to {outcome_file}. Include the result, exact revision "
         "or artifact, checks and gaps, and any decision needed. Link longer evidence by exact path or revision. "
-        "Start blockers with BLOCKED and identify the needed input and any checkpoint. "
+        "Start assignment blockers with BLOCKED. Identify the missing capability, evidence, possible prerequisites and checkpoint for orchestrator investigation. "
         "Run the reply command below and confirm delivery even for a "
         "blocker or an outcome with no changes.",
         "",

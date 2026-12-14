@@ -182,7 +182,13 @@ class SteeringTests(JobFixture):
     def test_all_branches_blocked_silences_every_channel_until_reopened(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
-        self.job.resolve(ident, "blocked", "Missing requirement", None, True, False)
+        with self.assertRaisesRegex(ValueError, "prerequisite investigation"):
+            self.command("resolve", ident, "blocked", "--evidence", "Missing backend", "--recovered")
+        self.assertFalse(self.job.blocked)
+        self.assertEqual(len(self.job.active()), 1)
+        self.command("resolve", ident, "blocked", "--evidence", "Missing requirement", "--recovered",
+                     "--prerequisites", "Customer must choose the retention period")
+        self.assertIn("retention period", self.command("item", "implement")["block_check"])
         self.assertTrue(work_blocked(self.job))
         self.assertEqual(queue_hint(self.path, {}), Steering("blocked"))
         engine = Engine(self.job.spec.config, "t9")
@@ -214,9 +220,92 @@ class SteeringTests(JobFixture):
         self.assertIn("Dispatch implement", send.call_args.args[0])
         self.assertIn("coder", send.call_args.args[0])
 
+    def test_deferred_only_is_not_a_job_block_and_review_can_need_external_input(self):
+        self.command("queue", "defer", "implement", "--reason", "User postponed rollout")
+        with self.assertRaisesRegex(ValueError, "deferred"):
+            self.job.decide("blocked", "Deferred")
+        self.command("queue", "resume", "implement")
+        self.command("queue", "start")
+        self.verify(self.job, "implement", "coder", "abc")
+        self.command("stage-block", "implement.review", "--evidence", "Need access to customer sandbox",
+                     "--prerequisites", "Customer owns the test environment")
+        self.assertEqual(self.job.queue({})[0]["state"], "blocked")
+        self.assertTrue(work_blocked(self.job))
+        self.job.reopen("implement.review", "Access restored")
+        self.assertIn("implement.review", self.job.status()["local"])
+
+    def test_job_block_requires_investigation_and_exhausting_independent_stages(self):
+        self.command("queue", "start")
+        self.command("stage-block", "implement", "--evidence", "Customer schema required",
+                     "--prerequisites", "No contract in the supplied files")
+        with self.assertRaisesRegex(ValueError, "prerequisite investigation"):
+            self.job.decide("blocked", "Need schema")
+        with self.assertRaisesRegex(ValueError, "authorized alternatives"):
+            self.job.decide("blocked", "Need schema", prerequisites="Checked inputs", alternatives=" ")
+        self.manifest["outcomes"]["other"] = dict(self.manifest["outcomes"]["implement"])
+        self.job = self.load()
+        with self.assertRaisesRegex(ValueError, "dependency-ready"):
+            self.command("stage-block", "other", "--evidence", "Approval pending",
+                     "--prerequisites", "Brief in review")
+        with self.assertRaisesRegex(ValueError, "other.approve"):
+            self.job.decide("blocked", "Need schema", prerequisites="Checked inputs", alternatives="None")
+        self.job.record_local("other.approve", "brief", "Reviewed", "reviewer")
+        self.runtime.members.return_value = {}
+        with self.assertRaisesRegex(ValueError, "independent stages.*other"):
+            self.job.decide("blocked", "Need schema", prerequisites="Checked inputs", alternatives="None")
+        self.assertFalse(self.job.spec.config.completion.exists())
+        self.assertTrue(self.job.state["queue_run"])
+
+    def test_worker_blocked_report_leads_to_prerequisites_and_parallel_dispatch(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+            self.job.report(ident, "BLOCKED: Missing checkout backend")
+        self.assertFalse(self.job.blocked)
+        self.assertEqual(self.job.queue({})[0]["state"], "reported")
+        self.assertIn("Investigate", self.job.queue({})[0]["reason"])
+        with self.assertRaisesRegex(ValueError, "active assignments"):
+            self.job.decide("blocked", "Backend required")
+        self.job.resolve(ident, "retry", "In scope. Schedule backend first", None, False, True)
+        self.job.reopen("implement.approve", "Add backend dependency")
+        brief = self.project / "brief.json"
+        for item, dependencies in (("checkout", []), ("network", []), ("lifecycle", ["network"]),
+                                   ("interactive", ["network", "lifecycle"]), ("implement", ["checkout"])):
+            brief.write_text(json.dumps(dict(self.manifest["outcomes"]["implement"], id=item,
+                                             action=f"Build {item}", depends_on=dependencies)))
+            action = ("update", item) if item == "implement" else ("add",)
+            self.command("queue", *action, "--file", str(brief))
+            self.job.record_local(item + ".approve", "brief", "Reviewed", "reviewer")
+        rows = {r["item"]: r for r in self.job.queue({})}
+        self.assertEqual({key for key in rows if rows[key]["state"] == "ready"}, {"checkout", "network"})
+        self.assertIn("checkout.integrate", rows["implement"]["reason"])
+        self.assertEqual(rows["interactive"]["state"], "waiting")
+        # Exercise the actual dispatch guard with two independent writer workspaces.
+        def staff(raw):
+            for name in ("coder", "second"):
+                workspace = self.project / name
+                workspace.mkdir()
+                raw["slots"][name] = {"role": "coder", "workspace": str(workspace)}
+        self.job.update_manifest(staff)
+        with patch.object(self.job, "verify_workspace", return_value={"status": "idle"}):
+            self.job.bind("second", "t4")
+            self.job.mark_context("second", None, "Fresh")
+            self.job.mark_context("coder", None, "Fresh")
+            self.job.dispatch("checkout", "coder")
+            self.job.dispatch("network", "second")
+        self.assertEqual({a["item"] for a in self.job.active()}, {"checkout", "network"})
+
     def test_job_block_persists_and_cannot_be_overwritten_by_completion(self):
         self.command("queue", "start")
-        self.job.decide("blocked", "Waiting for user")
+        self.command("stage-block", "implement", "--evidence", "Missing license",
+                     "--prerequisites", "SDK installed but requires license")
+        self.command("block", "--evidence", "Supply license", "--prerequisites", "Verified SDK installed",
+                     "--alternatives", "Only the owner can license this SDK")
+        decision = json.loads(self.job.spec.config.completion.read_text())
+        self.assertEqual(decision["review"]["stages"], {"implement": "Missing license"})
+        self.assertEqual(decision["review"]["prerequisites"], "Verified SDK installed")
+        self.assertFalse(self.job.state.get("queue_run"))
         self.runtime.server_status.return_value = {"ready": False, "state": "blocked"}
         self.assertEqual(self.command("server", "status")["steering"], "blocked")
         with self.assertRaisesRegex(ValueError, "already blocked"):

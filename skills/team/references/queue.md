@@ -4,7 +4,16 @@ Run `job queue list` to see every current task in dashboard order. The output in
 
 The `running` field in `job queue list` and `job status` records the orchestrator’s execution intent. Run `job queue start` when starting work and `job queue stop` when intentionally pausing it. While stopped, new assignments and assignment retries are rejected. Workers can still open previously sent assignments and report results. The backlog remains visible in both cases. See [steering state](team-server.md#steering-state) for reminder behavior.
 
-Run `job queue check` before reporting that the queue is finished. It fails on an empty queue or any remaining entry, including blocked, suspended and waiting jobs or candidates awaiting review or integration. `job status` and `job queue list` show the same queue state, remaining count and first unfinished ID. `verified` counts candidate verifications, while `finished` counts fully integrated outcomes (verified items for legacy jobs). A dashboard search only filters the displayed rows. A finished queue still requires final job acceptance and cleanup.
+Run `job queue check` before reporting that the queue is finished. It fails on an empty queue or any remaining entry, including blocked, deferred, suspended and waiting jobs or candidates awaiting review or integration. `job status` and `job queue list` show the same queue state, remaining count and first unfinished ID. `verified` counts candidate verifications, while `finished` counts fully integrated outcomes (verified items for legacy jobs). A dashboard search only filters the displayed rows. A finished queue still requires final job acceptance and cleanup.
+
+| State | Orchestrator action |
+| --- | --- |
+| Ready | Prerequisites are satisfied. Dispatch as soon as an eligible worker is available. |
+| Waiting | Identify the required stage, scheduled dependency or missing input and advance it. |
+| Blocked | Record the specific external resource, authorization or human decision needed for this stage. Continue independent work. |
+| Deferred | Only on user direction, run `job queue defer <id> --reason '<user instruction>'`. Keep the task visible and unfinished. Use `job queue resume <id>` when authorized. |
+
+If only deferred work and its dependents remain, run `job queue stop`. A user postponement requires no job block.
 
 ## Add a task
 
@@ -29,6 +38,17 @@ job queue list
 ```
 
 The command adds the task and syncs the linked checklist. Obtain brief approval for `cache-eviction.approve`. A dependency on `storage-interface` waits for its **integration**. Task readiness also requires a verified design, approved brief and available input files. Waiting rows explain the missing prerequisite.
+
+## Discover and schedule prerequisites
+
+Before declaring a blocker, trace the acceptance check through its callers, interfaces and implementation. Check whether the missing capability already exists or is scheduled. Reuse existing work. For an unscheduled prerequisite within the approved objective, the orchestrator must do the following.
+
+1. Preserve the worker's checkpoint and [reconcile the assignment](assignments.md#resolve-handoffs). If the verified blueprint lacks the required contract, [revise it](assignments.md#design-questions-and-revisions) and verify the replacement before using it.
+2. Add each independently testable prerequisite with `job queue add --file <brief.json>`. Include its write scope, wiring, checks and any dependencies of its own. Keep prerequisites in separate integration groups from their consumers.
+3. Reopen any existing approval with `job reopen <id>.approve --evidence '<new dependency>'`. Add the prerequisite outcome IDs to the dependent brief's `depends_on`, preserving existing dependencies. Apply the full brief with `job queue update <id> --file <brief.json>` and obtain approval for all new or revised briefs.
+4. Refresh `job queue list` and `job status`. Fill eligible slots across independent branches. Check again after each integration so newly eligible dependents can start immediately.
+
+For example, Serving #139 can depend on `saved-model-checkout`. Interactive Jobs #138 can depend on `network-endpoint` and `job-lifecycle`. Schedule the three backend outcomes and keep the two UI outcomes waiting for their own prerequisites. If lifecycle integration needs the endpoint first, record that edge and run checkout and endpoint work concurrently.
 
 ## Dispatch
 

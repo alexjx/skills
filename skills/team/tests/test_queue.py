@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from test_job import AgentObservation, Job, JobFixture, execute, state_path
 from team_job import parser
+from team_queue import deferred_reason
 
 
 class QueueTests(JobFixture):
@@ -95,6 +96,92 @@ class QueueTests(JobFixture):
         with self.assertRaisesRegex(ValueError, "empty"):
             self.command("check")
 
+    def test_defer_preserves_work_and_dependencies_until_explicit_resume(self):
+        self.setup_design()
+        self.add("frontend", depends_on=["implement"])
+        self.add("independent")
+        self.approve("implement", "frontend", "independent")
+        self.command("defer", "implement", "--reason", "User postponed checkout")
+        self.job = Job(self.path, runtime=self.runtime)
+        listed = self.command("list")
+        self.assertEqual(listed["remaining"], 3)
+        rows = {row["item"]: row for row in listed["queue"]}
+        self.assertEqual(rows["independent"]["eligible"], ["coder"])
+        self.assertEqual(rows["frontend"]["state"], "waiting")
+        self.assertEqual(rows["implement"]["state"], "deferred")
+        self.assertEqual(rows["implement"]["reason"], "User postponed checkout")
+        self.assertEqual(rows["implement"]["eligible"], [])
+        self.assertFalse(self.job.blocked)
+        with self.assertRaisesRegex(ValueError, "3 unfinished"):
+            self.command("check")
+        with self.assertRaisesRegex(ValueError, "[Dd]eferred"):
+            self.job.dispatch("implement", "coder")
+        self.command("stop")
+        self.command("resume", "implement")
+        listed = self.command("list")
+        self.assertFalse(listed["running"])
+        self.assertEqual(listed["queue"][0]["eligible"], ["coder"])
+        self.assertEqual(listed["queue"][0]["item"], "implement")
+
+    def test_deferred_candidate_keeps_verified_artifacts_and_holds_shared_integration(self):
+        self.setup_design()
+        self.add("a", integration_group="pair")
+        self.add("b", integration_group="pair")
+        self.approve("a", "b")
+        self.verify(self.job, "a", "coder", "rev-a")
+        self.job.record_local("a.review", "rev-a", "Reviewed", "reviewer")
+        self.command("defer", "a", "--reason", "User postponed release")
+        self.job.mark_context("coder", "b", "Fresh context")
+        self.verify(self.job, "b", "coder", "rev-b")
+        self.job.record_local("b.review", "rev-b", "Reviewed", "reviewer")
+        rows = {row["item"]: row for row in self.command("list")["queue"]}
+        self.assertEqual(rows["a"]["state"], "deferred")
+        self.assertEqual(rows["b"]["state"], "verified")
+        self.assertIn("Deferred a", rows["b"]["reason"])
+        self.assertNotIn("pair.integrate", self.job.status()["local"])
+        with self.assertRaisesRegex(ValueError, "[Dd]eferred"):
+            self.job.record_local("pair.integrate", "merged", "Integrated", "reviewer")
+        self.command("resume", "a")
+        self.assertIn("pair.integrate", self.job.status()["local"])
+        self.job.record_local("pair.integrate", "merged", "Integrated", "reviewer")
+        self.assertEqual(self.command("list")["finished"], 2)
+
+    def test_defer_shared_integration_keeps_other_work_available(self):
+        self.setup_design()
+        self.add("a", integration_group="pair")
+        self.add("b", integration_group="pair")
+        self.command("defer", "a", "--reason", "User postponed A")
+        self.assertIsNone(deferred_reason(self.job, "design"))
+        self.assertIsNone(deferred_reason(self.job, "b.review"))
+        for stage in ("a.approve", "a", "a.review", "pair.integrate"):
+            self.assertIn("User postponed A", deferred_reason(self.job, stage))
+        with self.assertRaisesRegex(ValueError, "[Dd]eferred"):
+            self.approve("a")
+        self.approve("b")
+        self.command("remove", "a", "--reason", "User withdrew A")
+        self.assertIsNone(deferred_reason(self.job, "pair.integrate"))
+        self.assertNotIn("a", Job(self.path).state["deferred"])
+
+    def test_defer_requires_orchestrator_reason_and_reconciled_unfinished_task(self):
+        self.setup_design()
+        self.approve("implement")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}), self.assertRaisesRegex(ValueError, "terminal"):
+            self.command("defer", "implement", "--reason", "Later")
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            self.command("defer", "implement", "--reason", " ")
+        with self.assertRaisesRegex(ValueError, "not deferred"):
+            self.command("resume", "implement")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with self.assertRaisesRegex(ValueError, "active"):
+            self.command("defer", "implement", "--reason", "Later")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+        self.job.resolve(ident, "verified", "Reviewed checkpoint", "abc", True, True)
+        self.job.record_local("implement.review", "abc", "Reviewed", "reviewer")
+        self.job.record_local("implement.integrate", "def", "Integrated", "reviewer")
+        with self.assertRaisesRegex(ValueError, "integrated"):
+            self.command("defer", "implement", "--reason", "Later")
+
     def test_priority_changes_preserve_dependencies_and_order_on_reload(self):
         self.setup_design()
         self.add("a")
@@ -171,7 +258,7 @@ class QueueTests(JobFixture):
         self.job.assignments[ident]["delivery"] = "uncertain"
         row = self.command("list")["queue"][0]
         self.assertIn("Reconcile", row["reason"])
-        self.job.resolve(ident, "blocked", "Needs input", None, True, False)
+        self.job.resolve(ident, "blocked", "Needs input", None, True, False, prerequisites="External contract missing")
         self.assertEqual(self.command("list")["queue"][0]["state"], "blocked")
         with self.assertRaisesRegex(ValueError, "blocked"):
             self.command("remove", "implement", "--reason", "Removed")

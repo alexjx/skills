@@ -378,7 +378,10 @@ def run_job_cli(*, combined=False):
                                "watchdog", "start"], caller=lead))["terminal"] == watcher
     assert job("server", "stop")["state"] == "stopped"
     assert job("server", "start")["ready"]
-    job("block", "--evidence", "Await human input")
+    job("stage-block", "design", "--evidence", "Missing external contract",
+        "--prerequisites", "Only the customer owns the missing contract")
+    job("block", "--evidence", "Supply the contract", "--prerequisites", "Checked project inputs",
+        "--alternatives", "Only the customer can define this contract")
     blocked = wait_server("blocked")
     assert blocked["terminal"] == watcher and blocked["steering"] == "blocked"
     assert job("server", "start")["state"] == "blocked"
@@ -391,6 +394,7 @@ def run_job_cli(*, combined=False):
         assert blocked["state"] == "blocked" and hc("get", watcher)["parent"] == lead
     job("server", "clear-block")
     assert job("server", "start")["ready"]
+    job("reopen", "design", "--evidence", "Contract supplied")
     expect_screen(watcher, "AGENTS")
     expect_screen(watcher, "ELAPSED")
     lead_time = time.strftime("%H:%M:%S", time.localtime(hc("get", lead)["status_ms"] / 1000))

@@ -12,7 +12,7 @@ Confirm `ready: true` before dispatch. Tell the user the returned terminal ID an
 
 From another console in the same Herdr session, run `job server attach` or `hc attach <terminal>`. The worker roster stays above the scrolling queue. Use Tab to change sections, Up/Down to select, Page Up/Down for a page and Home/End for the first or last row. Each section keeps its own selection through refreshes. Enter opens the selected worker or task. Esc returns to the overview. Detach with `Ctrl+\`.
 
-The queue shows reports first, then work in progress, ready tasks, blockers, suspensions, waiting tasks and verified candidates. Within each state, tasks keep queue order. Inspect a task for its scope, dependencies, readiness reason and assignment evidence. A ready task may still need an available worker. Use `job status --full` to check eligibility.
+The queue shows reports first, then work in progress and ready tasks. [Waiting, blocked and deferred tasks](queue.md) stay visible alongside suspensions and verified candidates. Within each state, tasks keep queue order. Inspect a task for its scope, dependencies, readiness reason and assignment evidence. A ready task may still need an available worker. Use `job status --full` to check eligibility.
 
 - If the orchestrator forgets to stop, press `x` in the overview and `y` to confirm. Any other key cancels. This has the same effect as `job queue stop`. If another job command holds the ledger lock, wait for it to finish and retry. Only the orchestrator can restart execution.
 - Press `/` to filter tasks as you type. Search matches the task ID, context, action and acceptance criteria. Enter applies the search and Esc clears it.
@@ -26,13 +26,22 @@ The dashboard starts in `standby` and refreshes the roster and backlog without s
 
 Run `job queue stop` when intentionally stopping execution. This blocks new dispatches and assignment retries, leaves the dashboard live, preserves assignments and suppresses all reminders. It does not interrupt workers. The display reflects changes at the next poll. Blocking the job, completing it, stopping the server or shutting it down also ends the run. After a pause or human blocker, restore server readiness and run `job queue start` when resuming execution. Standalone watchdogs retain their original behavior.
 
-Use `job server status` to distinguish the live dashboard from reminder delivery. `steering` shows whether the monitor can send reminders. When every unfinished branch depends on an explicitly blocked stage and no assignments or design revisions remain to reconcile, the server keeps observing the roster and suppresses all three reminder types. It displays `steering blocked` and automatically rechecks after a stage reopens or independent work appears. One blocked task leaves other branches running.
+Use `job server status` to distinguish the live dashboard from reminder delivery. `steering` shows whether the monitor can send reminders. When every unfinished branch depends on an explicitly blocked stage and no assignments or design revisions remain to reconcile, the server keeps observing the roster and suppresses all three reminder types. It displays `steering blocked` and automatically rechecks after a stage reopens or independent work appears. This leaves the job open. One blocked task leaves other branches running.
 
 ## Stop on completion or a human blocker
 
 - After verified integration, [release workers](assignments.md#close-a-worker) and [remove managed worktrees](job-schema.md#task-directory-and-worktrees). Verify every requirement, sync linked rows and check off verified unlinked rows. Run `job complete --evidence 'verified revision and checks'`. The server checks the decision against the plan hash, stops monitoring and releases the orchestrator label.
-- Run `job block --evidence 'specific human input needed'` when only human input can advance the job. Preserve ownership and worktrees. Once `job server status` shows `blocked` and the blocker is resolved, run `job server clear-block`, then `job server start`.
 - `job server stop` pauses monitoring without recording a decision. Completion, blocking and pausing all leave the dashboard available. Keep the dashboard open during normal pauses, blockers and completion. Reserve `job server shutdown` for an explicit exit or recovery. Starting a completed or blocked job's server again opens it for inspection without dispatching reminders.
+
+Before blocking the whole job, check `job status --full` and `job queue list`. Reconcile active assignments and confirm that no independent implementation, local stage, review or integration can advance. [Trace prerequisites](queue.md#discover-and-schedule-prerequisites) for every stalled branch and schedule anything the team can deliver. Try authorized alternatives. Record the external input for each affected stage with [the assignment or stage command](assignments.md#resolve-handoffs). The script rejects a job block while any nondeferred stage with satisfied dependencies lacks a recorded blocker, even if no worker is currently free. Document the investigation and ask for the indispensable input.
+
+```sh
+job block --evidence '<specific resource, permission or decision needed>' \
+  --prerequisites '<what was checked and why the team cannot supply it>' \
+  --alternatives '<authorized approaches examined and why each fails>'
+```
+
+Preserve ownership and worktrees. After the input arrives and `job server status` shows `blocked`, run `job server clear-block` and `job server start`. Reopen affected stages with evidence, refresh eligibility and run `job queue start` to resume authorized work.
 
 ## Behavior and recovery
 

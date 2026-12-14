@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from team_job import Job, execute, init, state_path
 from team_protocol import parse_message
-from team_server import AgentObservation, read_decision
+from team_server import AgentObservation, read_decision, write_decision
 
 
 class JobFixture(unittest.TestCase):
@@ -440,7 +440,8 @@ class OutcomeTests(JobFixture):
         self.runtime.server_status.return_value = {"ready": False}
         with self.assertRaisesRegex(ValueError, "Team Server"):
             job.recover_delivery(ident, "retry", "Absent")
-        job.decide("blocked", "Need user")
+        # Simulate a pre-existing decision from a job started before the blocking gate.
+        write_decision(job.spec.config, "blocked", "Need user")
         self.runtime.server_status.return_value = {"ready": True}
         with self.assertRaisesRegex(ValueError, "terminal job decision"):
             job.recover_delivery(ident, "retry", "Absent")
@@ -453,7 +454,8 @@ class OutcomeTests(JobFixture):
             job.start(ident)
             with self.assertRaises(subprocess.TimeoutExpired):
                 job.report(ident, "Checkpoint")
-        job.decide("blocked", "Need user")
+        # Simulate a pre-existing decision from a job started before the blocking gate.
+        write_decision(job.spec.config, "blocked", "Need user")
         self.runtime.send.side_effect = None
         job.recover_delivery(ident + ".report", "retry", "Report absent")
         self.assertEqual(self.runtime.send.call_count, 3)

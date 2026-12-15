@@ -98,7 +98,7 @@ Replace example template names with approved entries from `job templates`. Herdr
 
 ## Assignment timing
 
-The ledger records `dispatched_at`, `started_at`, `reported_at` and `resolved_at` in Unix milliseconds on each delegated assignment as events occur. For direct assignments, the start time is confirmed delivery, an estimate of when work begins. Older assignments record the explicit opening time. Recovering a brief preserves its original timestamps. Rework dispatched as a new assignment gets its own timestamps. Locally recorded stages have only a resolution time. The [dashboard](team-server.md) uses these optional fields without backfilling older records.
+The ledger records `dispatched_at`, `started_at`, `reported_at` and `resolved_at` in Unix milliseconds on each delegated assignment as events occur. New assignments start at worker acknowledgement. Delivery alone leaves the assignment awaiting acknowledgement. Historical timestamps retain their original meaning. Recovering a brief preserves its original timestamps. Rework dispatched as a new assignment gets its own timestamps. Locally recorded stages have only a resolution time. The [dashboard](team-server.md) uses these optional fields without backfilling older records.
 
 ## Work item sizing
 

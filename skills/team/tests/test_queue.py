@@ -34,6 +34,60 @@ class QueueTests(JobFixture):
         for name in names:
             self.job.record_local(f"{name}.approve", name, "Reviewed", "reviewer")
 
+    def test_rows_follow_delegated_stages_and_their_reports(self):
+        self.manifest["slots"]["check"] = dict(role="reviewer", workspace=str(self.project), write_scope="target")
+        self.manifest["reviewer"] = "check"
+        job = self.job = self.load()
+        job.start()
+        job.bind("check", "t4")
+
+        def handoff(stage, worker, artifact):
+            job.mark_context(worker, stage, "Verified context")
+            ident = job.dispatch(stage, worker)["message_id"]
+            row = self.command("list")["queue"][0]
+            self.assertEqual((row["item"], row["state"], row["worker"]), ("implement", "working", worker))
+            self.assertIn(stage, row["reason"])
+            self.assertFalse(row["eligible"])
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": job.terminals[worker]}):
+                job.start(ident)
+                job.report(ident, "Completed and verified")
+            row = self.command("list")["queue"][0]
+            self.assertEqual((row["state"], row["worker"]), ("reported", worker))
+            self.assertIn(stage, row["reason"])
+            job.resolve(ident, "verified", "Checked", artifact, False, True)
+
+        handoff("design", "designer", str(self.blueprint))
+        handoff("implement.approve", "check", "implement")
+        self.verify(job, "implement", "coder", "abc")
+        handoff("implement.review", "check", "abc")
+        handoff("implement.integrate", "check", "merged")
+        self.assertEqual(self.command("check")["state"], "finished")
+
+    def test_shared_design_respects_deferral_and_suspension(self):
+        self.manifest["outcomes"]["later"] = dict(self.manifest["outcomes"]["implement"])
+        self.job = self.load()
+        self.command("defer", "later", "--reason", "User postponed")
+        self.job.dispatch("design", "designer")
+        rows = self.command("list")["queue"]
+        self.assertEqual([(r["item"], r["state"], r["worker"]) for r in rows],
+                         [("implement", "working", "designer"), ("later", "deferred", None)])
+        self.job.revise_design("design", "Changed contract", drain=True)
+        self.assertTrue(all(row["state"] == "suspended" for row in self.job.queue({})))
+
+    def test_saved_report_stays_reported_when_notification_fails(self):
+        self.setup_design()
+        self.approve("implement")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+            self.job.report(ident, "READY\nContext: Check eviction after rollback.\nCandidate: abc\nChecks: passed")
+        for delivery in ("uncertain", "rejected"):
+            with self.subTest(delivery=delivery):
+                self.job.assignments[ident]["report"]["delivery"] = delivery
+                row = self.command("list")["queue"][0]
+                self.assertEqual((row["state"], row["worker"]), ("reported", "coder"))
+                self.assertIn(f"Reconcile report delivery: {delivery}", row["reason"])
+
     def test_stage_action_requires_available_eligible_designer(self):
         snapshot = {"t2": AgentObservation("done")}
         self.assertEqual(stage_action(self.job, {}), "")

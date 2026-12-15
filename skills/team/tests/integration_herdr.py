@@ -441,6 +441,11 @@ def run_job_cli(*, combined=False):
             guide = "worker" if role == "coder" else role
             path = JOB_SCRIPT.parents[1] / "references" / "roles" / f"{guide}.md"
             assert path.read_text().strip() in text, f"Missing inline {guide} guide"
+        ack = shlex.split(next(line for line in text.splitlines() if " ack --assignment " in line))
+        assert ack[-3:] == ["ack", "--assignment", assignment]
+        assert job("status")["active"][assignment]["started"] is False
+        assert json.loads(command(ack, caller=worker)) == {"started": True}
+        assert job("status")["active"][assignment]["started"] is True
         reply = shlex.split(text.splitlines()[-1])
         assert reply[-5:-1] == ["report", "--assignment", assignment, "--outcome-file"]
         return assignment, text, reply
@@ -508,6 +513,8 @@ Check that --limit 0 exits with status 2.
         wait_state(workers["coder"], "idle")
     Path(code_reply[-1]).write_text("READY\nContext: Review cache invalidation on rollback.\nCandidate: abc123\nChecks: unit tests passed\n")
     assert json.loads(command(code_reply, caller=workers["coder"]))["message_id"] == f"{implementation}.report"
+    assert job("status", "--next")["reconcile"][implementation]["report"] == "sent"
+    assert job("queue", "list")["queue"][0]["state"] == "reported"
     job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
     review("implement.review", "abc123", "Approved exact candidate abc123")
     review("implement.integrate", "def456", "Integrated abc123 at def456 and verified the result")

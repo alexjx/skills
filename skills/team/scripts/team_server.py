@@ -295,11 +295,11 @@ def clear_block(cfg):
 
 
 @contextlib.contextmanager
-def instance_lock(state, *, owner="watchdog"):
+def instance_lock(state, *, owner="watchdog", wait=False):
     state.parent.mkdir(parents=True, exist_ok=True)
     with Path(str(state) + ".lock").open("a") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(f"Another {owner} owns this state file") from exc
         try:
@@ -588,6 +588,7 @@ class OpenAssignment:
     workspace: Path
     role: str
     started: bool
+    ack_required: bool = False
 
 
 def open_assignments(job):
@@ -603,8 +604,10 @@ def open_assignments(job):
         recipient = parse_message(record["text"]).recipient
         if (recipient == job.endpoint(name)
                 and record["workspace"] == str(job.spec.slots[name].workspace)):
+            ack_required = bool(record.get("ack_required"))
+            started = record.get("started") or (record.get("direct") and not ack_required)
             yield OpenAssignment(ident, item, name, recipient.terminal, Path(record["workspace"]),
-                                 recipient.role, bool(record.get("direct") or record.get("started")))
+                                 recipient.role, bool(started), ack_required)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -842,16 +845,17 @@ class Engine:
                 if time.time() - record["last_direct_wall"] >= ASSIGNMENT_REMINDER_RESET_SECONDS:
                     record["attempts"] = 0
                     record.pop("alert", None)
+            missing = "acknowledgement" if worker.ack_required and not worker.started else "report"
             if absent:
                 reason = "worker terminal is missing or finished"
             elif worker.role != "coder":
-                reason = f"{worker.role} is idle without a report"
+                reason = f"{worker.role} is idle awaiting {missing}"
             elif record.get("rejected"):
                 reason = "worker reminder route was rejected"
             elif record.get("uncertain"):
                 reason = "reminder delivery is uncertain"
             elif record["attempts"] >= self.cfg.max_reminders:
-                reason = "worker reminder limit reached without a report"
+                reason = f"worker reminder limit reached awaiting {missing}"
             else:
                 reason = None
             if reason:
@@ -872,9 +876,15 @@ class Engine:
             kind, subject = "TEAM_SERVER_WORKER_RECOVERY", "Recover stalled assignment"
             delivery = {"statuses": NOTIFIABLE_STATES, "assignment": worker}
         else:
-            action = "Continue from your current context" if worker.started else "Follow the original assignment notice"
-            body = (f"Review the goal and remaining tasks for {label}. {action}. "
-                    "Finish all authorized work, then send one READY, DESIGN QUESTION or BLOCKED reply.")
+            if worker.started:
+                action = "Continue from your current context."
+            elif worker.ack_required:
+                action = "Run the original job ack command now to acknowledge receipt. Continue from the supplied handoff."
+            else:
+                action = "Follow the original assignment notice."
+            body = (f"{action} Review the goal and remaining tasks for {label}. No report is recorded. "
+                    "Finish all authorized work, then use the original job report command once for READY, "
+                    "DESIGN QUESTION or BLOCKED. Never use hc send.")
             kind, subject = "TEAM_SERVER_WORKER_RECONCILE", "Resume open assignment"
             delivery = {"worker": worker}
             record["attempts"] += 1

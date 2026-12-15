@@ -31,6 +31,7 @@ class SteeringTests(JobFixture):
         self.assertNotIn("outcomes", ready)
         ident = self.job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
             self.job.report(ident, "READY\nContext: Check cache expiry.\nCandidate: abc\nChecks: passed")
         for _ in range(2):
             self.assertEqual(self.command("status", "--next")["reconcile"][ident]["report"], "sent")
@@ -276,6 +277,8 @@ class SteeringTests(JobFixture):
     def test_idle_coder_reconciles_once_per_idle_period_even_when_lead_busy(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         send = Mock(return_value={"turn": 1})
 
@@ -289,7 +292,8 @@ class SteeringTests(JobFixture):
         send.assert_called_once()
         message = send.call_args.args[0]
         for expected in ("TEAM_SERVER_WORKER_RECONCILE", "To: coder | t3 | coder", ident,
-                         "goal", "remaining tasks", "Continue from your current context"):
+                         "goal", "remaining tasks", "Continue from your current context",
+                         "No report is recorded", "job report", "Never use hc send"):
             self.assertIn(expected, message)
         for command in ("--assignment", "job start", "team_job.py"):
             self.assertNotIn(command, message)
@@ -330,10 +334,63 @@ class SteeringTests(JobFixture):
         self.assertNotIn("worker", send.call_args.kwargs)
         send.call_args.kwargs["before_send"]()
 
-    def test_direct_delivery_needs_no_open_phase(self):
+    def test_report_is_durable_before_notification_even_when_delivery_fails(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        outcome = "READY\nContext: Check rollback.\nCandidate: abc\nChecks: tests passed"
+
+        def fail_notification(*args, **kwargs):
+            current = Job(self.path, runtime=self.runtime)
+            self.assertEqual(current.active_status()[ident]["report"], "uncertain")
+            self.assertEqual(current.queue({})[0]["state"], "reported")
+            self.assertFalse(queue_hint(self.path, {}).workers)
+            raise DeliveryNotAttempted("Recipient unavailable")
+
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
+            self.runtime.send.side_effect = fail_notification
+            with self.assertRaises(DeliveryNotAttempted):
+                self.job.report(ident, outcome)
+        current = Job(self.path, runtime=self.runtime)
+        self.assertEqual(current.active_status()[ident]["report"], "rejected")
+        self.assertEqual(current.compact(current.status())["outcomes"]["implement"], ["implementation", "reported"])
+        self.assertFalse(queue_hint(self.path, {}).workers)
+        self.runtime.send.side_effect = None
+        current.recover_delivery(ident + ".report", "retry", "Confirmed notification was rejected")
+        self.assertEqual(current.active_status()[ident]["report"], "sent")
+
+    def test_acknowledgement_changes_the_reminder_and_invalidates_an_inflight_send(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        hint = queue_hint(self.path, {})
+        self.assertFalse(hint.workers[0].started)
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        states = {"t1": "working", "t3": "idle"}
+        for now in range(0, 61, 10):
+            engine.step(states, now, send, steering=hint)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertIn("original job ack command", message)
+        self.assertNotIn("job start", message)
+        self.assertNotIn("job message", message)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
+        with self.assertRaisesRegex(DeliveryNotAttempted, "assignment changed"):
+            send.call_args.kwargs["before_send"]()
+        hint = queue_hint(self.path, {})
+        self.assertTrue(hint.workers[0].started)
+        for now in range(70, 131, 10):
+            engine.step(states, now, send, steering=hint)
+        self.assertEqual(send.call_count, 2)
+        self.assertNotIn("job ack", send.call_args.args[0])
+        self.assertIn("job report", send.call_args.args[0])
+
+    def test_legacy_direct_delivery_needs_no_open_phase(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         self.job.assignments[ident].update(direct=True, started=False)
+        self.job.assignments[ident].pop("ack_required", None)
         self.job.save()
         self.assertTrue(queue_hint(self.path, {}).workers[0].started)
         self.job.assignments[ident].pop("direct")

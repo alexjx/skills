@@ -27,8 +27,9 @@ def assignment_state(record):
     report = record.get("report")
     delivery = (report or record)["delivery"]
     if delivery not in {"sent", "observed"}:
-        kind = "report" if report else "assignment"
-        return "working", f"Reconcile {kind} delivery: {delivery}"
+        if report:
+            return "reported", f"Reconcile report delivery: {delivery}"
+        return "working", f"Reconcile assignment delivery: {delivery}"
     if report:
         status = report_status(parse_message(report["text"]).body)
         if status == "DESIGN QUESTION":
@@ -36,7 +37,9 @@ def assignment_state(record):
         if status == "BLOCKED":
             return "reported", "Investigate missing prerequisites and alternatives"
         return "reported", "Awaiting verification"
-    return "working", "In progress" if record.get("started") else "Awaiting start"
+    if record.get("started"):
+        return "working", "In progress"
+    return "working", "Awaiting acknowledgement" if record.get("ack_required") else "Awaiting start"
 
 
 def waiting_for(job, name, outcome):
@@ -108,24 +111,31 @@ def queue(job, snapshot):
         for name in job.spec.items:
             record = assignments.get(name)
             state = "verified" if name in job.verified else "pending"
+            reason = job.blocked.get(name, "")
             if name in job.blocked:
                 state = "blocked"
+            elif record and record.get("report"):
+                state, reason = assignment_state(record)
             elif record:
                 state = "active"
             rows.append({"item": name, "state": state, "worker": record["worker"] if record else None,
-                         "reason": job.blocked.get(name, ""), "eligible": []})
+                         "reason": reason, "eligible": []})
         return rows
     for name, outcome in job.spec.outcomes.items():
         stages = outcome.stages
-        record = assignments.get(name)
+        # A shared design or integration assignment advances each linked outcome.
+        record = next((assignments[stage] for stage in stages.values() if stage in assignments), None)
         worker = record["worker"] if record else None
         eligible = []
-        if reason := job.suspended(name):
+        if reason := job.suspended(name) or (record and job.suspended(record["item"])):
             state = "suspended"
         elif reason := job.state.get("deferred", {}).get(name):
             state = "deferred"
+            worker = None
         elif record:
             state, reason = assignment_state(record)
+            if record["item"] != name:
+                reason = f"{record['item']}: {reason}"
         elif name in job.verified:
             state = "verified"
             worker = saved_assignment(job, name).get("worker")
@@ -138,7 +148,7 @@ def queue(job, snapshot):
                 if stage in job.blocked:
                     state, reason = "blocked", f"Blocked at {stage}: {job.blocked[stage]}"
                     break
-                if stage not in job.verified or stage in assignments:
+                if stage not in job.verified:
                     reason = f"Awaiting {stage}"
                     break
             else:

@@ -1,6 +1,5 @@
 """Isolated tests. No hc process or network required."""
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -12,12 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SPEC = importlib.util.spec_from_file_location(
-    "team_server", Path(__file__).parents[1] / "scripts/team_server.py")
-w = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = w
-if SPEC.origin and Path(SPEC.origin).exists():
-    SPEC.loader.exec_module(w)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import team_server as w
 
 
 def terminal(address, cwd, status="idle"):

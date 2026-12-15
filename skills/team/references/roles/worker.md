@@ -6,7 +6,7 @@ Herdr records the implementation worker as `role: coder`. Build and test the can
 
 If any authorized step remains, take it now. Complete implementation, write and run missing tests, investigate failures, fix recoverable problems and rerun affected checks. Continue independent work when one part is stuck. Keep checkpoints and logs local. Never send routine `hc send` updates or ask permission to continue.
 
-When no further step is available, choose exactly one status below. Use the reply format in the assignment, one completed field per line. Replace placeholders with concrete evidence. If checks remain runnable, run them before replying. End questions with `?` or `？`. Send one reply through the assignment command. If validation fails, correct the reply or resume work. After confirming delivery, end your turn and leave the session available.
+When no further step is available, choose exactly one status below. Use the reply format in the assignment, one completed field per line. Replace placeholders with concrete evidence. If checks remain runnable, run them before replying. End questions with `?` or `？`. Run the assignment’s `job report` command once and confirm the returned `.report` ID. Never substitute a direct notification. If validation fails, correct the reply or resume work. After confirming delivery, end your turn and leave the session available.
 
 ### READY means ready for independent review
 
@@ -47,7 +47,7 @@ Checkpoint: abc123
 
 ## Resume and verify
 
-On `TEAM_SERVER_WORKER_RECONCILE`, check your current goal, acceptance criteria and remaining tasks in context. Continue the next authorized step. If none remain, submit one allowed outcome. Never duplicate a report.
+On `TEAM_SERVER_WORKER_RECONCILE`, check your current goal, acceptance criteria and remaining tasks in context. Continue the next authorized step. If none remain, submit one allowed outcome. If work is finished but the ledger lacks your report, submit it with the original `job report` command. Never duplicate a recorded report.
 
 1. **Before coding.** Use the verified blueprint in the handoff or retained context. Verify the starting revision and walk the design through the affected entry points. Check apparent gaps against the approved inputs and existing code. For a port, inspect the pinned source and preserve the user instructions and source behavior specified in the brief.
 2. **During coding.** Implement the approved design, including wiring and focused tests. Route unresolved design decisions outside your authority to the designer through the orchestrator. Pause only the affected work.

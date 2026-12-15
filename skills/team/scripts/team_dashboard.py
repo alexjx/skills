@@ -120,7 +120,10 @@ def agent_columns(width, template, terminal, state, since, elapsed, work):
 
 
 def workers(job, snapshot, width):
-    tasks = {r["worker"]: r["item"] for r in job.active_status().values()}
+    tasks = {}
+    for row in job.active_status().values():
+        phase = "reported " if row["report"] else "awaiting ack " if row["started"] is False else ""
+        tasks[row["worker"]] = phase + row["item"]
     now_ms = time.time_ns() // 1_000_000
     for name, slot in job.spec.slots.items():
         if name in job.state.get("retired", {}):

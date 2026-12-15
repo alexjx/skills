@@ -170,6 +170,12 @@ class Job:
             self.save()
             return {"guides": guides[1:]}
 
+        self.ack(assignment_id)
+        record = self.assignments[assignment_id]
+        return {"guides": record["guides"], "assignment": record["brief"]}
+
+    def ack(self, assignment_id):
+        """Record acceptance without transferring the brief or guides again."""
         record = self.assignments[assignment_id]
         if "brief" not in record:
             raise ValueError("This saved assignment uses its original instructions")
@@ -189,7 +195,7 @@ class Job:
             if record["delivery"] == "uncertain":
                 record.update(delivery="observed", delivery_evidence="Assigned worker opened the assignment")
             self.save()
-        return {"guides": record["guides"], "assignment": record["brief"]}
+        return {"started": True}
 
     def require_orchestrator_guides(self):
         require_terminal(self.spec.config.orchestrator)
@@ -509,7 +515,7 @@ class Job:
         kind = ASSIGNMENT_KINDS[item.role]
         brief = render_assignment(kind, context=shared + updates, **args)
         message = render_assignment(kind, context=delta + updates, snapshots=fresh, continuation=prior_id, **args)
-        record = {"text": message, "brief": brief, "direct": True, "shared_hash": shared_hash,
+        record = {"text": message, "brief": brief, "direct": True, "ack_required": True, "shared_hash": shared_hash,
                   "dispatched_at": time.time_ns() // 1_000_000,
                   "guides": guides, "started": False, "item": item_id, "worker": worker,
                   "workspace": str(slot.workspace), "writes": item.writes,
@@ -534,7 +540,7 @@ class Job:
         if type(result.get("turn")) is not int:
             raise ValueError(f"Ambiguous delivery of {message.message_id}; inspect it before retrying")
         record.update(delivery="sent", turn=result["turn"])
-        if record.get("direct"):
+        if record.get("direct") and not record.get("ack_required"):
             record.update(started=True, started_at=time.time_ns() // 1_000_000)
         self.save()
         return {"message_id": message.message_id, "turn": result["turn"]}
@@ -544,6 +550,8 @@ class Job:
         legacy = "brief" not in assignment
         if not legacy:
             require_terminal(parse_message(assignment["text"]).recipient.terminal)
+            if assignment.get("ack_required") and not assignment["started"]:
+                raise ValueError(f"Run job ack --assignment {ident} before reporting")
             if assignment.get("direct"):
                 if assignment["delivery"] == "rejected":
                     raise ValueError("Assignment delivery was rejected")
@@ -580,7 +588,7 @@ class Job:
         record["delivery_evidence"] = nonempty(evidence, "delivery evidence")
         if disposition == "observed":
             record["delivery"] = "observed"
-            if record.get("direct") and not record["started"]:
+            if record.get("direct") and not record.get("ack_required") and not record["started"]:
                 record.update(started=True, started_at=time.time_ns() // 1_000_000)
             self.save()
             return {"message_id": ident, "delivery": "observed"}
@@ -929,7 +937,10 @@ class Job:
                 elif ident in self.blocked:
                     state = "blocked"
                 elif ident in active:
-                    state = "reported" if active[ident]["report"] in {"sent", "observed"} else "active"
+                    row = active[ident]
+                    state = "reported" if row["report"] else "active"
+                    if not row["report"] and row["started"] is False:
+                        state = "awaiting_ack"
                 elif ident in status["ready"] or ident in status["local"]:
                     state = "ready"
                 else:
@@ -1148,6 +1159,8 @@ def parser():
     send = commands.add_parser("dispatch", help="Record, render, and send an eligible assignment")
     send.add_argument("item")
     send.add_argument("--to", required=True)
+    ack = commands.add_parser("ack", help="Acknowledge the delivered assignment without reloading context")
+    ack.add_argument("--assignment", required=True)
     start = commands.add_parser("start", help="Load orchestrator guides or recover a saved assignment")
     start.add_argument("--assignment", help="Recover the full worker brief and readings if context was lost")
     report = commands.add_parser("report", help="Record and send an assignment outcome")
@@ -1242,6 +1255,8 @@ def execute(job, args):
             return job.reset(args.worker, args.evidence)
         case "dispatch":
             return job.dispatch(args.item, args.to)
+        case "ack":
+            return job.ack(args.assignment)
         case "start":
             return job.start(args.assignment)
         case "report":
@@ -1278,7 +1293,7 @@ def main():
     args = parser().parse_args()
     path = args.job_file.resolve()
     try:
-        with instance_lock(state_path(path), owner="job command"):
+        with instance_lock(state_path(path), owner="job command", wait=args.command in {"ack", "report"}):
             result = init(args, path) if args.command == "init" else execute(Job(path), args)
         if args.command in {"server", "watchdog"} and args.action == "attach":
             if result["state"] in {"missing", "finished"}:

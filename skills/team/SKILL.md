@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Team
 
-Work directly from the received assignment and retained context. Use its reply command when handing off. Legacy planners follow [Plan the job](#plan-the-job).
+For every delegated stage, run the supplied `job ack` before work and `job report` at handoff. Work from the inline brief and retained context. Only the job CLI updates the ledger. A chat message, file or terminal state cannot advance the workflow. Legacy planners follow [Plan the job](#plan-the-job).
 
 ## Set up or resume a job
 

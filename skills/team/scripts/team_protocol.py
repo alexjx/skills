@@ -330,6 +330,8 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
     if snapshots is None:
         body.extend(("", "Assignment readings:", *(f"- {path}" for path in reading)))
     else:
+        body.extend(("", "Before work, acknowledge this assignment. Expect started=true.",
+                     job_command(job_file, "ack", "--assignment", message_id)))
         for guide in snapshots:
             body.extend(("", f"Reading: {guide['path']}", guide["text"].rstrip()))
     if dependencies:
@@ -353,7 +355,7 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
     if snapshots is None:
         body.append("Run the command below and confirm delivery.")
     else:
-        body.append("Write your result to the file named by --outcome-file, then run and confirm delivery.")
+        body.append("Mandatory handoff: write the --outcome-file, run this command and confirm the .report ID. A file or hc send alone cannot update the ledger.")
     body.extend(("", reply))
     return Message(kind, f"{kind.replace('_', ' ').capitalize()} for {item_id}", f"{job_id}/{item_id}",
                    message_id, sender, recipient, follows, "\n".join(body)).render()

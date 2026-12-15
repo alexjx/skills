@@ -88,6 +88,7 @@ Prime the cache, update and read the new value. Delete and expect a miss.
     def verify(self, job, item, worker, artifact):
         ident = job.dispatch(item, worker)["message_id"]
         with patch.dict("os.environ", {"HC_TERMINAL_ID": job.terminals[worker]}):
+            job.ack(ident)
             job.report(ident, f"READY\nContext: Review cache invalidation on rollback.\nCandidate: {artifact}\nChecks: tests passed"
                        if job.spec.items[item].role == "coder" else "Completed and verified")
         job.resolve(ident, "verified", "Evidence inspected", artifact, False, False)
@@ -159,7 +160,7 @@ class JobTests(JobFixture):
         self.assertEqual(message.in_response_to, ident)
         self.assertEqual((message.sender.terminal, message.recipient.terminal), ("t2", "t1"))
 
-    def test_direct_assignment_includes_guides_and_allows_immediate_reply(self):
+    def test_direct_assignment_requires_lightweight_ack_before_reply(self):
         extra = self.project / "task-guide.md"
         extra.write_text("Apply the cache plan.")
         self.manifest["items"]["design"]["skills"] = [str(extra)]
@@ -183,6 +184,13 @@ class JobTests(JobFixture):
             self.assertEqual(execute(job, lookup), {"text": notice})
             with self.assertRaisesRegex(ValueError, "terminal t1"):
                 execute(job, brief)
+            with self.assertRaisesRegex(ValueError, "job ack"):
+                job.report(ident, "Plan ready")
+            self.assertFalse(self.load().assignments[ident]["started"])
+            self.assertEqual(job.ack(ident), {"started": True})
+            start_time = job.assignments[ident]["started_at"]
+            self.assertEqual(job.ack(ident), {"started": True})
+            self.assertEqual(job.assignments[ident]["started_at"], start_time)
             job.report(ident, "Plan ready")
         self.assertTrue(self.load().status()["active"][ident]["started"])
 
@@ -197,6 +205,7 @@ class JobTests(JobFixture):
             sent = self.runtime.send.call_args.args[2]
             self.assertNotIn("start --assignment", sent)
             with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+                job.ack(ident)
                 job.report(ident, "Blueprint ready")
             job.resolve(ident, "retry", "Clarify TTL", None, False, True)
             return sent

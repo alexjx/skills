@@ -95,36 +95,36 @@ class DashboardTests(JobFixture):
 
         with clock(100):
             ident = job.dispatch("implement", "coder")["message_id"]
-        self.assertEqual(elapsed(101), "00:00:01")
+        self.assertEqual(elapsed(101), "-")
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             with clock(102):
-                job.start(ident)
+                job.ack(ident)
             with clock(104):
-                job.start(ident)
-            self.assertEqual(elapsed(109, 50), "00:00:09")
+                job.ack(ident)
+            self.assertEqual(elapsed(109, 50), "00:00:07")
             with clock(112):
                 job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: aaa\nChecks: tests passed — First attempt")
             with clock(115):
                 job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: aaa\nChecks: tests passed — First attempt")
-        self.assertEqual(elapsed(116), "00:00:12")
+        self.assertEqual(elapsed(116), "00:00:10")
         with clock(117):
             job.resolve(ident, "retry", "Correct the candidate", None, False, True)
         history = "\n".join(line for line, _ in details(self.load(), "Outcomes", "implement")[0])
-        for label in ("Dispatch delay 00:00:00", "Worker time 00:00:12",
+        for label in ("Dispatch delay 00:00:02", "Worker time 00:00:10",
                       "Resolution delay 00:00:05", "Total 00:00:17"):
             self.assertIn(label, history)
         with clock(200):
             retry = job.dispatch("implement", "coder")["message_id"]
-        self.assertEqual(elapsed(201), "00:00:13")
+        self.assertEqual(elapsed(201), "00:00:10")
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             with clock(203):
-                job.start(retry)
-            self.assertEqual(elapsed(210), "00:00:22")
+                job.ack(retry)
+            self.assertEqual(elapsed(210), "00:00:17")
             with clock(214):
                 job.report(retry, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Corrected")
         with clock(220):
             job.resolve(retry, "verified", "Checked", "abc", False, False)
-        self.assertEqual(elapsed(300), "00:00:26")
+        self.assertEqual(elapsed(300), "00:00:21")
         job.assignments[ident].pop("started_at")
         job.save()
         self.assertEqual(elapsed(301), "-")
@@ -166,7 +166,7 @@ class DashboardTests(JobFixture):
         job.record_local("implement.approve", "implement", "Approved brief", "reviewer")
         ident = job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
-            job.start(ident)
+            job.ack(ident)
             job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Candidate abc ready")
         snap = {"t3": AgentObservation("done")}
         view = View()
@@ -409,7 +409,7 @@ class DashboardTests(JobFixture):
         job = self.load()
         ident = job.dispatch("design", "designer")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t2"}):
-            job.start(ident)
+            job.ack(ident)
             job.report(ident, "Ready for review")
         master, slave = os.openpty()
         self.addCleanup(os.close, master)

@@ -23,6 +23,20 @@ def git(directory, *args):
     return result.stdout.rstrip("\n")
 
 
+def writer_conflict(workspace, active):
+    """Git worktrees share objects, but each checkout has its own index and HEAD."""
+    if workspace == active:
+        return True
+    overlap = workspace.is_relative_to(active) or active.is_relative_to(workspace)
+    try:
+        target = git(workspace, "rev-parse", "--absolute-git-dir")
+        other = git(active, "rev-parse", "--absolute-git-dir")
+    except (OSError, ValueError):
+        # Non-Git workspaces still use the ordinary path ownership rule.
+        return overlap
+    return target == other
+
+
 def admin_dir(project, path):
     # A replacement worktree can reuse both a slot's path and Git's directory name.
     # Keep a unique ownership token outside its checkout, in its private Git directory.

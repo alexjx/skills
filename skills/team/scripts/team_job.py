@@ -393,11 +393,15 @@ class Job:
         for record in active:
             if record["item"] == item_id or record["worker"] == worker:
                 return "item or worker already has an active assignment"
-            if item.role == "integrator" and self.spec.items[record["item"]].role == "integrator":
-                return "another integration is active"
-            active_workspace = Path(record["workspace"])
-            if item.writes and record["writes"] and (slot.workspace.is_relative_to(active_workspace)
-                                                     or active_workspace.is_relative_to(slot.workspace)):
+        return self.writer_wait(item, slot.workspace, active)
+
+    def writer_wait(self, item, workspace, active):
+        if not item.writes:
+            return None
+        for record in active:
+            if not record["writes"]:
+                continue
+            if team_worktree.writer_conflict(workspace, Path(record["workspace"])):
                 return f"active writer {record['worker']} overlaps the workspace"
         return None
 
@@ -706,8 +710,8 @@ class Job:
             return "Unverified dependencies: " + ", ".join(missing)
         if missing := [str(path) for path in item.inputs if not path.exists()]:
             return "Missing inputs: " + ", ".join(missing)
-        if item.role == "reviewer" and item.writes and any(r["writes"] for r in self.active()):
-            return "Reconcile active writers before local integration"
+        if item.writes:
+            return self.writer_wait(item, self.spec.slots[self.spec.orchestrator].workspace, self.active())
         return None
 
     def affected(self, item_id):

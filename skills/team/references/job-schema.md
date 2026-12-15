@@ -72,7 +72,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
 }
 ```
 
-Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a named worker retain that constraint until their briefs are replaced. Keep concurrent writers in separate worktrees within the project. Set `max_parallel` for delegated assignments.
+Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a named worker retain that constraint until their briefs are replaced. Use a separate Git worktree for each concurrent writer, including integration. A linked worktree under ignored `.agents/` can run alongside the main checkout. Ordinary subdirectories share the checkout even when ignored. Set `max_parallel` for delegated assignments.
 
 Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required task readings. Role guides follow assigned duties automatically. A coder gets the worker guide. A lead who owns design and review gets both guides. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 

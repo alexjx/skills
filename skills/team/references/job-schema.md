@@ -96,9 +96,49 @@ Replace example template names with approved entries from `job templates`. Herdr
 
 ## Work item sizing
 
-Give each worker a substantial, independently verifiable outcome. Before splitting, name the behavior or invariant the worker owns, the boundary where it can be observed and the check that proves it. Keep implementation, wiring, focused tests and tightly coupled documentation together. If a fragment has no meaningful result until a sibling task lands, combine them or split at a contract that can be exercised independently.
+The orchestrator owns assignment sizing as part of planning. Minimize the number of handoffs required to deliver independently verified work within the team's implementation and review capacity. Choose the largest cohesive assignment that one worker can independently implement, test and correct, and that the reviewer can reliably assess.
 
-For example, assign cache invalidation on update and delete with its read-back tests together. Separate tasks for adding a helper, calling it and testing it would force three handoffs for one behavior. An existing contract is sufficient. Never add an API or unrelated work to make an assignment look substantial.
+- **Requirement** — A behavior the completed feature must satisfy.
+- **Assignment** — A cohesive implementation responsibility delegated to one worker.
+- **Acceptance check** — An independently verifiable result of an assignment.
+
+One implementation outcome in the queue can cover multiple requirements and acceptance checks. Keep each check visible in the plan.
+
+### Consolidate related work
+
+Keep work together when it shares any of the following and consolidation fits both worker and reviewer capacity.
+
+- Business responsibility or data ownership.
+- Implementation context, callers or persistence structures.
+- Transaction boundaries or lifecycle invariants.
+- Test fixtures or verification environments.
+- Edits that would otherwise require coordination between workers.
+
+Include implementation, wiring, focused tests, related documentation and corrections in the same assignment. For example, one worker can own cache invalidation on update and delete with both read-back checks. Use existing contracts where sufficient. Never add an API or unrelated work to enlarge an assignment.
+
+### Split only when justified
+
+Split when one or more of these conditions justify the extra handoffs.
+
+- Independent responsibilities can progress concurrently with stable interfaces and disjoint write ownership.
+- A prerequisite must be integrated before another outcome can proceed.
+- The combined work exceeds the selected worker's effective context, implementation or verification capacity.
+- Independent failure or rollback boundaries materially reduce risk.
+- The combined candidate would be difficult to review reliably.
+
+An independently testable behavior alone does not justify a separate assignment.
+
+### Review the decomposition
+
+Before dispatch, compare adjacent assignments.
+
+1. Could one worker complete both with substantially less repeated investigation or verification?
+2. Would separate workers need to negotiate interfaces, synchronize edits or exchange intermediate results?
+3. Can each worker finish using its approved blueprint and integrated dependencies without routine communication?
+4. Can the reviewer reliably assess the combined candidate?
+5. Does the added parallelism justify another dispatch, review, integration and possible rework cycle?
+
+Merge assignments when doing so reduces total delivery effort within worker and reviewer capacity. Treat concurrency as an upper bound. Never split cohesive work merely to occupy available workers.
 
 ## Existing jobs
 

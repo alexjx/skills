@@ -20,16 +20,20 @@ Follow the [job CLI](references/job-schema.md#job-cli) to initialize one manifes
 
 | Role | Owns |
 | --- | --- |
-| Orchestrator | Requirements, planning, coordination, acceptance and closure |
+| Orchestrator | Requirements, planning, assignment sizing, coordination, acceptance and closure |
 | [Designer](references/roles/designer.md) | Implementation-ready blueprint covering architecture, components, interfaces, implementation and verification. Owns design revisions |
 | [Coding worker](references/roles/worker.md) | Implementation, wiring, focused tests and fixes |
 | [Reviewer](references/roles/reviewer.md) | Brief approval, candidate review, integration and essential checks |
 
 ## Plan the job
 
-Preserve user instructions and clarifications, scope, outcomes and acceptance checks in the plan. Agree on concurrency and escalation. [Staff the roles](references/assignments.md#staff-the-roles), [declare outcomes](references/job-schema.md#manifest) and run `job scaffold` and `job lint`. [Verify Team Server readiness](references/team-server.md#orchestrator-setup) before dispatch.
+Preserve user instructions and clarifications, scope, outcomes and acceptance checks in the plan. Agree on concurrency and escalation.
 
-Maintain the [execution queue](references/queue.md) as the implementation plan. Give each outcome a design, write scope, brief and acceptance checks. Choose an eligible worker only when dispatching. Use the CLI for live queue and worker changes so the server picks them up without a restart. When the user changes a blueprint, [register the revision](references/assignments.md#design-questions-and-revisions) immediately.
+Before finalizing the [execution queue](references/queue.md), review [work item sizing](references/job-schema.md#work-item-sizing). Start with cohesive implementation responsibilities and attach all applicable acceptance checks. Consolidate adjacent assignments to reduce repeated context loading, worker communication, review cycles and integration overhead. Account for both coding worker and reviewer capacity. Prefer fewer autonomous assignments when splitting offers little measurable benefit.
+
+[Staff the roles](references/assignments.md#staff-the-roles), [declare outcomes](references/job-schema.md#manifest) and run `job scaffold` and `job lint`. [Verify Team Server readiness](references/team-server.md#orchestrator-setup) before dispatch.
+
+Maintain the queue as the implementation plan. Give each outcome a design, write scope, brief and acceptance checks. At dispatch, choose an eligible worker using the [context isolation rules](references/assignments.md#worker-context-isolation). Prefer a new session for independent assignments. Use the CLI for live queue and worker changes so the server picks them up without a restart. When the user changes a blueprint, [register the revision](references/assignments.md#design-questions-and-revisions) immediately.
 
 On resume reconcile active handoffs, workers and write ownership from `job status --full`, saved messages and the plan before reassigning.
 
@@ -37,8 +41,8 @@ On resume reconcile active handoffs, workers and write ownership from `job statu
 
 As orchestrator, run `job queue start` before the first dispatch or an authorized resume. A stopped queue rejects dispatch and assignment retries. If the user stops the queue from the dashboard, respect the pause and wait for permission to resume. Run `job queue stop` when intentionally stopping work. Leave the run active while waiting for reports.
 
-1. Check `job queue list` for reports, priorities, dependencies and eligible slots. Use `job status` for verification stages, local work, pending worker changes and design revisions. Check [work item sizing](references/job-schema.md#work-item-sizing) and [prepare and dispatch](references/assignments.md#prepare-and-dispatch) eligible work. Finish local stages you own.
-2. [Resolve handoffs](references/assignments.md#resolve-handoffs). Investigate every worker `BLOCKED` report. After each outcome, dependency change or clarification, refresh `job queue list` and `job status`. Fill available slots with meaningful independent work and advance local stages before yielding.
+1. Check `job queue list` for reports, priorities, dependencies and eligible slots. Use `job status` for verification stages, local work, pending worker changes and design revisions. Before implementation dispatch, confirm the selected worker can fit the brief, readings and necessary code in context with room to edit and test. Then [prepare and dispatch](references/assignments.md#prepare-and-dispatch) eligible work. Finish local stages you own.
+2. [Resolve handoffs](references/assignments.md#resolve-handoffs). Investigate every worker `BLOCKED` report. After each outcome, dependency change or clarification, refresh `job queue list` and `job status`. Dispatch ready independent work up to the concurrency limit and advance local stages before yielding.
 3. [Review and integrate](references/assignments.md#review-and-integrate) exact revisions. Worker reports are claims. Require independent reviewer checks and verify the integrated behavior against the user's requirements before acceptance. [Close workers and remove managed worktrees](references/assignments.md#close-a-worker) after verified integration and [complete the job](references/team-server.md#stop-on-completion-or-a-human-blocker). Publishing and merging require user authorization.
 
 ## Before declaring a blocker

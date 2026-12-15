@@ -11,7 +11,7 @@ Run `job templates` to discover this machine's Herdr templates. Each entry shows
 }
 ```
 
-These names are examples. Check the actual catalog. A template name identifies its current local definition. After launch, confirm the running model and provider before [recording context](assignments.md#staff-the-roles). If a template is missing or the model differs, reconcile with the user before dispatch. Never infer permission from the template description.
+These names are examples. Check the actual catalog. A template name identifies its current local definition. After launch, confirm the running model and provider before [recording context](assignments.md#worker-context-isolation). If a template is missing or the model differs, reconcile with the user before dispatch. Never infer permission from the template description.
 
 ## Add and inspect
 
@@ -24,7 +24,7 @@ job worker show coder-3
 
 Add defaults to the coder role and creates a managed Git worktree at HEAD. To use an existing workspace, pass `--workspace /absolute/project/checkout`. Use `--role designer` or `--role reviewer` for other roles and supply `--write-scope` where a role needs it. Adding a slot preserves existing role designations. For a designated designer or reviewer, replace the existing worker in place when switching providers.
 
-The CLI records the slot before preparing the checkout and starting the terminal. If interrupted, inspect `job worker show <slot>` and `job status --full`. If worktree creation failed, reconcile the checkout before retrying `job worktree create <slot>`. If the slot exists with a ready workspace and no binding, retry `job launch <slot>`. The same launch can recover its matching live terminal. Check the prompt and record fresh context before dispatch.
+The CLI records the slot before preparing the checkout and starting the terminal. If interrupted, inspect `job worker show <slot>` and `job status --full`. If worktree creation failed, reconcile the checkout before retrying `job worktree create <slot>`. If the slot exists with a ready workspace and no binding, retry `job launch <slot>`. The same launch can recover its matching live terminal. Verify [session context](assignments.md#worker-context-isolation) before dispatch. A recovered terminal may retain prior work.
 
 ## Drain, replace and remove
 

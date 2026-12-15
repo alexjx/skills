@@ -10,12 +10,20 @@ Use `hc ls --json` to identify existing panels. Use `job bind <slot> <terminal>`
 
 For a new small model, start with one bounded outcome before scaling out. Confirm the client can open and reply to assignments, edit in its worktree and run checks. If context overflows or the worker stalls, narrow the delivered blueprint, supply a concrete example or split at a testable boundary. If the same failure recurs, preserve the checkpoint and use the agreed reassignment path.
 
-Inspect the ready prompt with `hc read --lines 0 <terminal>`. Record it with `job context <slot> --fresh --evidence '<observation>'` or use `--item <item>` for verified related context. Use `job reset <slot> --evidence '<observation>'` for an approved reset only after confirming the worker is free and the prompt has no draft or dialog. Inspect the resulting session before recording its context.
+## Worker context isolation
+
+As orchestrator, prefer a new worker session for each independent assignment. Never carry conversation history into unrelated work, even within the same job. Reuse a session only for continuation, corrections or directly related work where the retained context clearly helps. An idle slot or a shared repository alone does not justify reuse.
+
+Inspect the prompt with `hc read --lines 0 <terminal>` before dispatch, including after binding or recovering a terminal.
+
+- **Fresh session.** Verify that the session has no prior task history. Record `job context <slot> --fresh --evidence '<observation>'`. This command only records the observation. It does not clear history.
+- **Related work.** When switching stages, record `job context <slot> --item <stage> --evidence '<observation and reason for reuse>'`. Identify the shared outcome or dependency and how the retained context helps.
+- **Unrelated or uncertain context.** Start a new session or use an approved `job reset <slot> --evidence '<observation>'` after confirming the worker is free and the prompt has no draft or dialog. Verify and record fresh context before dispatch. If freshness cannot be verified, use a new session.
 
 ## Prepare and dispatch
 
 1. Give the designer the requirements, baseline and [blueprint criteria](roles/designer.md#prepare-the-blueprint). Inspect the [blueprint](roles/designer.md#prepare-the-blueprint) against the baseline and each outcome brief. Record the paths, contracts and cases checked. Return unresolved decisions or unsupported assumptions to the designer before verification. For local design use `job record-blueprint <design> --artifact <absolute-path> --evidence '<checks>'`. For delegated design use `job resolve`.
-2. Use [generated stage IDs](job-schema.md#stages). Dispatch each ready stage with `job dispatch <stage> --to <slot>`. When switching stages inspect the prompt and use `job context <slot> --item <stage> --evidence '<observation>'`. The recipient opens the saved assignment with the supplied command.
+2. Use [generated stage IDs](job-schema.md#stages). Verify [worker context isolation](#worker-context-isolation) before dispatching each ready stage with `job dispatch <stage> --to <slot>`. The recipient opens the saved assignment with the supplied command.
 3. The reviewer [checks the brief](roles/reviewer.md#before-implementation-dispatch) before implementation. For local review inspect `job item <stage>`, perform the work, then use `job record-review <stage> --artifact '<brief ID or revision>' --evidence '<checks>'` for each accepted reviewer stage. For a separate reviewer verify the reported result with `job resolve`. Return incomplete briefs for revision before approval.
 
 ## Resolve handoffs

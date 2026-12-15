@@ -17,8 +17,7 @@ Announce at start: "I'm using the execute-plan skill to implement this plan."
 
 1. Read the plan file specified by the user.
 2. Review critically — identify ambiguities, missing context, or contradictions.
-3. If concerns exist: raise them with the user **before proceeding**.
-4. If no concerns: continue to Step 2.
+3. Check concerns against the code and approved decisions. Track unresolved questions against the affected tasks and continue dependency analysis.
 
 ---
 
@@ -49,9 +48,7 @@ If **no safe parallel slice exists**, fall through to sequential execution (Step
 
 ## Step 3: Parallel Execution (when safe slices exist)
 
-Run at most **2–3 parallel subagents** per wave:
-
-### For each parallel wave:
+Keep at most **3 subagents** active at once.
 
 1. Identify the next group of independent tasks (up to 3).
 2. Spawn one subagent per task using whatever subagent mechanism the current environment supports.
@@ -61,8 +58,7 @@ Run at most **2–3 parallel subagents** per wave:
    - Relevant file paths and context (do not assume subagent has memory).
    - Expected output: specific files changed, functions added, tests written.
    - Any constraints from the original plan.
-5. Wait for all agents in the wave to complete before launching the next wave.
-6. After each wave: run Step 5 (verify) before continuing.
+5. Verify each result as it arrives (Step 5). Start newly eligible tasks as capacity opens. Continue independent local work while agents run.
 
 ---
 
@@ -77,9 +73,9 @@ When no safe parallel slice exists, execute tasks one at a time:
 
 ---
 
-## Step 5: Verify Each Wave / Task
+## Step 5: Verify Each Task
 
-After every wave or sequential task, verify before continuing:
+Verify each task before starting its dependents.
 
 ```
 - Run the project's test suite if available.
@@ -89,10 +85,8 @@ After every wave or sequential task, verify before continuing:
 ```
 
 If verification fails:
-- Do **not** continue to the next wave.
-- Diagnose the failure.
-- Re-run the failing task (or fix it in-context) before proceeding.
-- If blocked: stop and ask the user for clarification.
+- Trace the failure, fix recoverable problems and rerun affected checks. If the same failure recurs, reassess the cause and try another authorized approach.
+- Keep dependents waiting and advance independent tasks.
 
 ---
 
@@ -131,7 +125,7 @@ When spawning a subagent, include:
 ## Expected Output
 <deliverables: files, functions, tests>
 
-Implement exactly what is described. Report what changed and any blockers.
+Finish all authorized work in your assignment, including tests and fixes. Report verified changes and any indispensable input still missing.
 ```
 
 ### Dependency Tree Format (for internal tracking)
@@ -151,21 +145,16 @@ Tasks:
 
 ## When to Stop and Ask
 
-Stop immediately and ask the user when:
+Investigate reported blockers and plan conflicts. Supply in-scope prerequisites and route unresolved design choices to the designated designer through the orchestrator when those roles exist. Ask the user only for indispensable input or authorization the team cannot supply.
 
-- A task has a blocker that isn't self-resolvable (missing dependency, broken environment).
-- The plan has a critical gap that prevents starting a task.
-- Verification fails twice for the same task.
-- A subagent reports a conflict or contradiction with the plan.
-
-Do not guess or work around blockers silently.
+Pause only affected tasks. Before ending your turn, finish every independent authorized step. If progress still requires outside input, explain what you tried, what remains and exactly what is needed.
 
 ---
 
 ## Constraints
 
-- Maximum **2–3 parallel subagents** per wave. Do not spawn more.
+- Use at most **3 concurrent subagents**.
 - Prefer **smaller independent tasks** for parallelization over large coupled ones.
-- Always verify after each wave — never skip verification to save time.
+- Verify each completed task before releasing its dependents.
 - Do not parallelize when in doubt — sequential is always safe.
 - Never start implementation on `main`/`master` without explicit user consent.

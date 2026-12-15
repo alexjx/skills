@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from test_job import AgentObservation, Job, JobFixture, execute, state_path
 from team_job import parser
-from team_queue import deferred_reason
+from team_queue import deferred_reason, stage_action
 
 
 class QueueTests(JobFixture):
@@ -34,6 +34,42 @@ class QueueTests(JobFixture):
         for name in names:
             self.job.record_local(f"{name}.approve", name, "Reviewed", "reviewer")
 
+    def test_stage_action_requires_available_eligible_designer(self):
+        snapshot = {"t2": AgentObservation("done")}
+        self.assertEqual(stage_action(self.job, {}), "")
+        self.assertEqual(stage_action(self.job, {"t2": AgentObservation("working")}), "")
+        self.assertEqual(stage_action(self.job, snapshot), "Dispatch design to designer.")
+        with patch.dict(self.job.contexts, clear=True):
+            self.assertEqual(stage_action(self.job, snapshot), "")
+        self.job.dispatch("design", "designer")
+        self.assertEqual(stage_action(self.job, snapshot), "")
+
+    def test_stage_action_tracks_local_work_and_skips_coding(self):
+        self.manifest["designer"] = "lead"
+        job = self.load()
+        job.start()
+        self.assertIn("local stage design", stage_action(job, {}))
+        job.record_local("design", str(self.blueprint), "Checked", "designer")
+        self.assertIn("implement.approve", stage_action(job, {}))
+        job.record_local("implement.approve", "implement", "Reviewed", "reviewer")
+        self.assertEqual(stage_action(job, self.runtime.members.return_value), "")
+        self.verify(job, "implement", "coder", "abc")
+        self.assertIn("implement.review", stage_action(job, {}))
+        job.record_local("implement.review", "abc", "Approved", "reviewer")
+        self.assertIn("implement.integrate", stage_action(job, {}))
+        job.record_local("implement.integrate", "def", "Integrated", "reviewer")
+        self.assertEqual(stage_action(job, {}), "")
+
+    def test_stage_action_ignores_held_approval(self):
+        self.setup_design()
+        revision = {"design": {"reason": "New contract", "affected": ["implement.approve"]}}
+        with patch.dict(self.job.state, revisions=revision):
+            self.assertEqual(stage_action(self.job, {}), "")
+        with patch.dict(self.job.blocked, {"implement.approve": "Needs permission"}):
+            self.assertEqual(stage_action(self.job, {}), "")
+        self.command("defer", "implement", "--reason", "User postponed")
+        self.assertEqual(stage_action(self.job, {}), "")
+
     def test_prepared_queue_has_no_owner_until_dispatch_and_uses_current_capacity(self):
         self.assertIn("blueprint", self.command("list")["queue"][0]["reason"])
         self.setup_design()
@@ -51,7 +87,7 @@ class QueueTests(JobFixture):
         self.assertEqual(self.command("list")["queue"][0]["state"], "working")
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             self.job.start(ident)
-            self.job.report(ident, "Verified locally")
+            self.job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Verified locally")
         row = self.command("list")["queue"][0]
         self.assertEqual((row["state"], row["worker"]), ("reported", "coder"))
         self.job.resolve(ident, "verified", "Inspected", "abc", False, True)

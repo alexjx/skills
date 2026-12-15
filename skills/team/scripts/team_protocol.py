@@ -212,18 +212,90 @@ def job_command(job_file, *args):
     return shlex.join(["uv", "run", "--no-project", str(JOB_SCRIPT), "--job-file", str(job_file), *args])
 
 
-def render_start_request(assignment, job_file):
-    message = parse_message(assignment)
-    start = job_command(job_file, "start", "--assignment", message.message_id)
-    body = ("Run this command as your first action. Read the returned guides before acting on the assignment."
-            f"\n\n{start}")
-    return Message(message.kind, message.subject, message.job_item, message.message_id, message.sender,
-                   message.recipient, message.in_response_to, body).render()
+CODER_VERSION = 5
+CODER_FORMAT = f"Coder reply format v{CODER_VERSION}"
+CODER_FIELDS = {
+    "READY": {
+        "Context": "what changed, where to review it and which behavior or risk to check",
+        "Candidate": "reviewable revision",
+        "Checks": "commands and observed results or evidence path",
+    },
+    "DESIGN QUESTION": {
+        "Question": "what must the designer decide?",
+        "Reason": "why the approved inputs leave a choice that requires the designer",
+        "Impact": "which remaining action requires this decision and why",
+        "Evidence": "blueprint section and code checked",
+        "Checkpoint": "revision or local path",
+    },
+    "BLOCKED": {
+        "Reason": "why you cannot proceed after trying authorized alternatives",
+        "Question": "what must the orchestrator supply?",
+        "Prerequisite": "missing resource, permission or dependency and which action it prevents",
+        "Evidence": "attempts, observed failure and alternatives tried",
+        "Checkpoint": "revision or local path",
+    },
+}
+CODER_REPLY = CODER_FORMAT + """
+Keep working while any authorized step remains. Finish implementation, write and run missing tests,
+investigate failures, fix what you can and rerun affected checks. Keep checkpoints local.
+Only end your turn for a verified candidate, an indispensable design decision or a missing prerequisite
+you cannot supply. Finish all independent work first. Send exactly one matching reply in the order shown.
+READY means ready for independent review. Give the reviewer context instead of justifying readiness.
+DESIGN QUESTION asks the designer for a decision. Explain why you must ask and why work stopped.
+BLOCKED asks the orchestrator for intervention. Explain why no authorized way forward remains.
+Replace every placeholder. After confirming delivery, end your turn and leave the session open.
+
+""" + "\n\n".join(
+    "\n".join([status, *(f"{key}: <{hint}>" for key, hint in fields.items())])
+    for status, fields in CODER_FIELDS.items()
+)
+
+
+def validate_coder_reply(outcome, version=CODER_VERSION):
+    status, *lines = outcome.splitlines()
+    fields = CODER_FIELDS.get(status)
+    if not fields:
+        raise ValueError(CODER_REPLY)
+    # Honor the instructions already delivered to workers on older assignments.
+    if version < 5:
+        keys = ("Candidate", "Checks")
+        if status != "READY":
+            extra = {1: ("Why",), 2: (), 3: ("Impact",) if status == "DESIGN QUESTION" else ("Prerequisite",)}
+            keys = ("Question", *extra[min(version, 3)], "Evidence", "Checkpoint")
+        fields = ("Reason", *keys) if version in (2, 4) else keys
+    if len(lines) != len(fields):
+        raise ValueError(f"Use exactly one {status} reply with fields {', '.join(fields)}")
+    for line, field in zip(lines, fields):
+        key, _, value = line.partition(":")
+        value = value.strip()
+        if key != field or not value or re.fullmatch(r"<.*>", value):
+            raise ValueError(f"Expected a completed {field}: line in {status}")
+        if field == "Question" and not re.fullmatch(r".*[^?？\s]\s*[?？]+", value):
+            raise ValueError("Ask a specific question ending in ? or ？")
+        if version < 5:
+            continue
+        # Catch clear non-answers. The orchestrator still verifies the evidence.
+        answer = value.casefold().rstrip(".。?？").strip()
+        if answer in {"none", "n/a", "todo", "tbd", "pending", "unfinished", "unknown", "-"} or not answer:
+            raise ValueError(f"Supply a concrete {field} or continue working")
+        if field == "Checks" and re.fullmatch(
+                r"(?:(?:tests|checks) )?(?:not run(?: yet)?|not tested|skipped|failed|not started)", answer):
+            raise ValueError("Run the required checks and investigate failures before reporting READY")
+        if field == "Question" and re.fullmatch(r"(?:can|may|should) (?:i|we) (?:continue|proceed)", answer):
+            raise ValueError("Continue authorized work without asking permission")
+
+
+def report_status(body):
+    """Recognize questions consistently, including older free-text blocker reports."""
+    for status in ("DESIGN QUESTION", "BLOCKED"):
+        if re.match(rf"{status}\b", body.lstrip()):
+            return status
+    return None
 
 
 def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, job_file, plan,
                       core_id, project, workspace, context, action, done_when, skills, dependencies,
-                      follows=None):
+                      follows=None, snapshots=None, continuation=None):
     kind = identifier(kind, "assignment type", MESSAGE_KIND)
     if (kind == "WORKER_OUTCOME" or sender.role != "orchestrator" or recipient.role == "orchestrator"
             or sender.agent == recipient.agent or sender.terminal == recipient.terminal):
@@ -245,18 +317,21 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
     outcome_file = job_file.parent / f"{message_id}.outcome.md"
     reply = job_command(job_file, "report", "--assignment", message_id, "--outcome-file", str(outcome_file))
 
-    body = [
-        f"Herdr core: {core_id}",
-        f"Project prefix: {scope}",
-        f"Workspace: {workspace}",
-        f"Job plan: {plan}",
-        "",
-        "Snapshots supplied by job start:",
-        *(f"- {path}" for path in reading),
-        "",
-        "Verify the sender, role, workspace, and write scope against the assigned plan section. "
-        "Use the supplied revisions and sections. Report missing or conflicting inputs as BLOCKED.",
-    ]
+    retained = snapshots is not None and continuation is not None
+    if retained:
+        body = [f"Continue from {identifier(continuation, 'prior assignment ID')}.", f"Workspace: {workspace}"]
+    else:
+        body = [
+            f"Herdr core: {core_id}",
+            f"Project prefix: {scope}",
+            f"Workspace: {workspace}",
+            f"Job plan: {plan}",
+        ]
+    if snapshots is None:
+        body.extend(("", "Assignment readings:", *(f"- {path}" for path in reading)))
+    else:
+        for guide in snapshots:
+            body.extend(("", f"Reading: {guide['path']}", guide["text"].rstrip()))
     if dependencies:
         body.extend(("", "Verified prerequisites:",
                      *(f"- {item}: {evidence}" for item, evidence in dependencies.items())))
@@ -266,14 +341,20 @@ def render_assignment(kind, *, job_id, item_id, message_id, sender, recipient, j
         f"Action: {action}",
         f"Done when: {done_when}",
         "",
-        f"Required final action: Write a concise outcome to {outcome_file}. Include the result, exact revision "
-        "or artifact, checks and gaps, and any decision needed. Link longer evidence by exact path or revision. "
-        "Start assignment blockers with BLOCKED. Identify the missing capability, evidence, possible prerequisites and checkpoint for orchestrator investigation. "
-        "Run the reply command below and confirm delivery even for a "
-        "blocker or an outcome with no changes.",
-        "",
-        reply,
     ))
+    if snapshots is None:
+        body.append(f"Required final action: Write your outcome to {outcome_file}.")
+    if recipient.role == "coder":
+        # Inline worker guides already contain the ordered examples for all three outcomes.
+        body.append(CODER_REPLY if snapshots is None else CODER_FORMAT)
+    elif not retained:
+        body.append("Report the exact revision or artifact, results, checks and gaps. "
+                    "Start blockers with BLOCKED and give the missing input, reason, attempts and checkpoint.")
+    if snapshots is None:
+        body.append("Run the command below and confirm delivery.")
+    else:
+        body.append("Write your result to the file named by --outcome-file, then run and confirm delivery.")
+    body.extend(("", reply))
     return Message(kind, f"{kind.replace('_', ' ').capitalize()} for {item_id}", f"{job_id}/{item_id}",
                    message_id, sender, recipient, follows, "\n".join(body)).render()
 
@@ -285,6 +366,12 @@ def render_report(assignment, outcome, *, require_skills_read=True):
             or message.sender.terminal == message.recipient.terminal):
         raise ValueError("A report must respond to an orchestrator assignment")
     outcome = body_text(outcome, "Outcome")
+    if message.recipient.role == "coder":
+        instructions = message.body.splitlines()
+        for version in range(CODER_VERSION, 0, -1):
+            if f"Coder reply format v{version}" in instructions:
+                validate_coder_reply(outcome, version)
+                break
     if require_skills_read:
         skills = SKILLS_SECTION.search(outcome)
         if skills is None or not ((skills.group("inline") or "").strip() or outcome[skills.end():].strip()):

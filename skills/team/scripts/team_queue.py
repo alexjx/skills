@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from team_job_spec import OUTCOME_VERSION, nonempty, read_list, token, unique_object
-from team_protocol import parse_message, scoped_blueprint, validate_blueprint
+from team_protocol import parse_message, report_status, scoped_blueprint, validate_blueprint
 from team_server import QUIET_STATES
 
 
@@ -30,7 +30,10 @@ def assignment_state(record):
         kind = "report" if report else "assignment"
         return "working", f"Reconcile {kind} delivery: {delivery}"
     if report:
-        if parse_message(report["text"]).body.lstrip().startswith("BLOCKED"):
+        status = report_status(parse_message(report["text"]).body)
+        if status == "DESIGN QUESTION":
+            return "reported", "Route question to the designated designer"
+        if status == "BLOCKED":
             return "reported", "Investigate missing prerequisites and alternatives"
         return "reported", "Awaiting verification"
     return "working", "In progress" if record.get("started") else "Awaiting start"
@@ -50,6 +53,26 @@ def waiting_for(job, name, outcome):
     if inputs:
         return "Missing inputs: " + ", ".join(inputs)
     return None
+
+
+def stage_action(job, snapshot):
+    """Find one actionable non-coding stage without polling Herdr."""
+    active = job.active()
+    assigned = {record["item"] for record in active}
+    for ident, item in job.spec.items.items():
+        if (item.role == "coder" or ident in assigned or ident in job.verified or ident in job.blocked
+                or job.suspended(ident) or deferred_reason(job, ident)):
+            continue
+        if job.spec.local(item):
+            if not job.local_wait(item):
+                return f"Complete local stage {ident}."
+            continue
+        for worker, slot in job.spec.slots.items():
+            observation = snapshot.get(job.terminals.get(worker))
+            if (slot.role == item.role and observation and observation.status in QUIET_STATES
+                    and not job.eligibility(ident, worker, active=active)):
+                return f"Dispatch {ident} to {worker}."
+    return ""
 
 
 def queue_summary(job, rows):

@@ -30,6 +30,7 @@ TERMINAL_ID = re.compile(r"t[0-9a-z]+")
 ROLE_LABEL = "watchdog-role"
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 DEFAULT_COMMAND_TIMEOUT = 75
+ASSIGNMENT_REMINDER_RESET_SECONDS = 30 * 60
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
 PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 ORCHESTRATOR_HISTORY_LINES = 100
@@ -533,32 +534,38 @@ class HC:
                 break
         return False
 
-    def send(self, message, *, statuses=QUIET_STATES, before_send=None):
+    def send(self, message, *, statuses=QUIET_STATES, before_send=None, worker=None):
         try:
-            route = self.delivery_route(statuses)
+            route = self.delivery_route(statuses, worker)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             raise DeliveryNotAttempted(str(exc)) from exc
         if before_send:
             before_send()
         return self.call(["send", "--json", *route, message])
 
-    def delivery_route(self, statuses):
+    def delivery_route(self, statuses, worker=None):
         self.verify_core()
         self_id = os.environ.get("HC_TERMINAL_ID", "")
         if not TERMINAL_ID.fullmatch(self_id):
             raise RuntimeError("Unable to verify local Team Server terminal ID")
         sender = self.call(["get", "--json", self_id])
         sender_cwd = self.live_directory(sender, self_id, server=True)
-        recipient = self.cfg.orchestrator
+        recipient = worker.terminal if worker else self.cfg.orchestrator
         target = self.call(["get", "--json", recipient])
         target_cwd = self.live_directory(target, recipient)
         if not local_directories(self.cfg.cwd_prefix, sender_cwd, target_cwd):
             owner = "Team Server" if _dashboard is not None else "watchdog"
-            raise RuntimeError(f"Orchestrator {recipient} is outside the {owner}'s directory scope")
+            raise RuntimeError(f"Recipient {recipient} is outside the {owner}'s directory scope")
+        if worker:
+            key, value = self.cfg.label.split("=", 1)
+            labels = target.get("labels")
+            if (target_cwd != worker.workspace or not isinstance(labels, dict)
+                    or labels.get(key) != value or labels.get(ROLE_LABEL) != "coder"):
+                raise RuntimeError("Worker workspace or assignment labels changed")
         status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status
         if word not in statuses:
-            raise RuntimeError(f"Orchestrator status {word!r} does not allow this reminder")
+            raise RuntimeError(f"Recipient status {word!r} does not allow this reminder")
         # hc supports --if idle/working. For done, rely on the live status check above.
         condition = ["--if", word] if word != "done" else []
         return [*condition, recipient]
@@ -573,11 +580,40 @@ def work_blocked(job):
 
 
 @dataclasses.dataclass(frozen=True)
+class OpenAssignment:
+    assignment: str
+    item: str
+    name: str
+    terminal: str
+    workspace: Path
+    role: str
+    started: bool
+
+
+def open_assignments(job):
+    from team_protocol import parse_message
+    for ident, record in job.assignments.items():
+        if ("resolution" in record or "report" in record or "brief" not in record
+                or record.get("delivery") not in {"sent", "observed"}):
+            continue
+        name, item = record["worker"], record["item"]
+        if (name in job.state.get("draining", {}) or name in job.state.get("retired", {})
+                or item in job.blocked or job.suspended(item)):
+            continue
+        recipient = parse_message(record["text"]).recipient
+        if (recipient == job.endpoint(name)
+                and record["workspace"] == str(job.spec.slots[name].workspace)):
+            yield OpenAssignment(ident, item, name, recipient.terminal, Path(record["workspace"]),
+                                 recipient.role, bool(record.get("direct") or record.get("started")))
+
+
+@dataclasses.dataclass(frozen=True)
 class Steering:
     mode: str = "enabled"
     hint: str = ""
     actionable: bool = False
     run: str | None = None
+    workers: tuple[OpenAssignment, ...] = ()
 
 
 def queue_hint(job_file, snapshot):
@@ -585,7 +621,7 @@ def queue_hint(job_file, snapshot):
     if not job_file:
         return Steering()
     from team_job import Job
-    from team_queue import queue_summary
+    from team_queue import queue_summary, stage_action
     try:
         job = Job(job_file)
         run = job.state.get("queue_run")
@@ -593,30 +629,35 @@ def queue_hint(job_file, snapshot):
             return Steering("standby")
         if work_blocked(job):
             return Steering("blocked")
+        workers = tuple(open_assignments(job))
         if snapshot.get(job.spec.config.orchestrator, AgentObservation(None)).status not in QUIET_STATES:
-            return Steering(run=run)
+            return Steering(workers=workers, run=run)
         rows = job.queue(snapshot)
+        stage = stage_action(job, snapshot)
     except (ValueError, OSError, LookupError, TypeError, AttributeError):
         # Never infer unattended work from a partial manifest. Retry on the next poll.
         return Steering("waiting for job data")
-    actions = []
+    actions = [stage] if stage else []
     for record in job.active():
         if record.get("report"):
-            actions.append(f"Reconcile report for {record['item']}.")
+            actions.insert(0, f"Reconcile report for {record['item']}.")
+            break
+        if record["delivery"] in {"rejected", "uncertain"}:
+            actions.insert(0, f"Inspect {record['delivery']} assignment delivery for {record['item']} before retrying.")
             break
     for row in rows:
         if row["eligible"]:
             actions.append(f"Dispatch {row['item']} to an eligible worker such as {row['eligible'][0]}.")
             break
     if actions:
-        return Steering(run=run, hint=" ".join(actions), actionable=True)
+        return Steering(workers=workers, run=run, hint=" ".join(actions), actionable=True)
     counts = queue_summary(job, rows)
     if counts["remaining"]:
-        return Steering(run=run, hint=f"{counts['remaining']} unfinished. Check {counts['first_unfinished']} "
-                              "and run job queue list for the full backlog.")
+        return Steering(workers=workers, run=run,
+                        hint=f"{counts['remaining']} unfinished. Check {counts['first_unfinished']}.")
     if rows:
-        return Steering(run=run, hint="All queue entries are finished. Check remaining acceptance and cleanup.")
-    return Steering(run=run)
+        return Steering(workers=workers, run=run, hint="All queue entries are finished. Check remaining acceptance and cleanup.")
+    return Steering(workers=workers, run=run)
 
 
 class Engine:
@@ -632,6 +673,7 @@ class Engine:
             self.state.pop("ready", None)
         if not terminal or self.state["outcome"] != "complete" or read_decision(cfg) != "complete":
             self.state["outcome"] = "monitoring"
+        self.assignment_gates = {}
         self.idle_gate = StatusGate(cfg.idle_seconds, cfg.poll_seconds, INACTIVE_STATES)
         self.working_gate = StatusGate(cfg.orchestrator_working_seconds, cfg.poll_seconds, WORKING_STATES)
         # A restart never restores a partially observed interval.
@@ -669,6 +711,7 @@ class Engine:
             return "orchestrator_finished"
         if self.state.get("terminal"):
             if (self.state.get("steering") != steering.mode or self.state.get("queue_run") != steering.run):
+                self.assignment_gates.clear()
                 self.state["queue_run"] = steering.run
                 self.state["steering"] = steering.mode
                 self.state["working_reminder_attempted"] = False
@@ -696,6 +739,9 @@ class Engine:
         ready = self.idle_gate.observe(idle_snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
         if self.notify_worker_errors(snapshot, send):
+            return "sent"
+        if self.job_file and self.reconcile_assignments(steering, snapshot, now, send):
+            self.idle_gate.reset()
             return "sent"
         if working_ready and not self.state["working_reminder_attempted"]:
             if self.client.has_recent_hc_message():
@@ -729,14 +775,9 @@ class Engine:
         number = self.state["reminders"] + 1
         workers = ", ".join(sorted(ident for ident in snapshot if ident != self.cfg.orchestrator)) or "none"
         exited = ", ".join(sorted(ident for ident, state in snapshot.items() if state == "finished")) or "none"
-        body = (f"Monitored workers at the idle check: {workers}.\n"
-                f"Exited workers: {exited}.\n\n"
-                f"Before dispatching more work or making a final job decision, reconcile every worker "
-                f"listed here or in the job plan at {self.cfg.plan}. Match each outstanding assignment "
-                "to reports, checkpoints, and artifacts. Record verified outcomes and keep unresolved "
-                "handoffs pending. Investigate worker blockers, schedule in-scope prerequisites and update "
-                "dependencies. Dispatch remaining eligible work. If the job is complete, verify it "
-                "and record the decision. See Wait for messages in the team skill.")
+        body = (f"Workers: {workers}. Exited workers: {exited}.\n"
+                "Reconcile reports and checkpoints. Resolve blockers, dispatch eligible work and "
+                "finish local tasks. Verify the result before recording completion.")
         if steering.hint:
             body = steering.hint + "\n\n" + body
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
@@ -758,6 +799,105 @@ class Engine:
         self.state["pending"] = False
         self.save()
         return outcome
+
+    def reconcile_assignments(self, steering, snapshot, now, send):
+        recovery = self.state.setdefault("assignment_recovery", {})
+        active = {worker.assignment for worker in steering.workers}
+        for ident in self.assignment_gates.keys() - active:
+            del self.assignment_gates[ident]
+        stale = recovery.keys() - active
+        if stale:
+            for ident in stale:
+                del recovery[ident]
+            self.save()
+        for worker in steering.workers:
+            ident = worker.assignment
+            status = snapshot.get(worker.terminal, "missing")
+            absent = status in {"missing", "finished"}
+            record = recovery.get(ident, {})
+            if record.get("run") != steering.run or record.get("started") != worker.started:
+                record = {"run": steering.run, "started": worker.started, "attempts": 0}
+                recovery[ident] = record
+                self.assignment_gates.pop(ident, None)
+            if status == "working" and (record.get("alert") or record.get("cooldown")):
+                record.pop("alert", None)
+                record.pop("cooldown", None)
+                self.save()
+            states = {"missing", "finished"} if absent else QUIET_STATES
+            gate = self.assignment_gates.get(ident)
+            if gate is None or gate.states != states:
+                gate = StatusGate(self.cfg.idle_seconds, self.cfg.poll_seconds, states)
+                self.assignment_gates[ident] = gate
+            gate.duration = self.cfg.idle_seconds
+            if not absent and record.get("cooldown"):
+                gate.duration = max(gate.duration, self.cfg.cooldown_seconds)
+            if not gate.observe({worker.terminal: status}, now):
+                continue
+            if (not absent and worker.role == "coder" and record["attempts"]
+                    and not record.get("uncertain") and not record.get("rejected")):
+                # Older ledgers have no timestamp. Start their quiet period on first observation.
+                if "last_direct_wall" not in record:
+                    record["last_direct_wall"] = time.time()
+                    self.save()
+                if time.time() - record["last_direct_wall"] >= ASSIGNMENT_REMINDER_RESET_SECONDS:
+                    record["attempts"] = 0
+                    record.pop("alert", None)
+            if absent:
+                reason = "worker terminal is missing or finished"
+            elif worker.role != "coder":
+                reason = f"{worker.role} is idle without a report"
+            elif record.get("rejected"):
+                reason = "worker reminder route was rejected"
+            elif record.get("uncertain"):
+                reason = "reminder delivery is uncertain"
+            elif record["attempts"] >= self.cfg.max_reminders:
+                reason = "worker reminder limit reached without a report"
+            else:
+                reason = None
+            if reason:
+                if record.get("alert") == reason or snapshot.get(self.cfg.orchestrator) not in NOTIFIABLE_STATES:
+                    continue
+            gate.reset()
+            return self.send_assignment_reminder(worker, record, reason, send)
+
+    def send_assignment_reminder(self, worker, record, reason, send):
+        ident = worker.assignment
+        label = f"{ident} ({worker.item})"
+        previous = record.copy()
+        if reason:
+            record["alert"] = reason
+            body = (f"Assignment {label} on {worker.terminal} needs recovery because {reason}. "
+                    "Check delivery and the last checkpoint. Confirm ownership before "
+                    "resuming or reassigning. Continue independent work.")
+            kind, subject = "TEAM_SERVER_WORKER_RECOVERY", "Recover stalled assignment"
+            delivery = {"statuses": NOTIFIABLE_STATES, "assignment": worker}
+        else:
+            action = "Continue from your current context" if worker.started else "Follow the original assignment notice"
+            body = (f"Review the goal and remaining tasks for {label}. {action}. "
+                    "Finish all authorized work, then send one READY, DESIGN QUESTION or BLOCKED reply.")
+            kind, subject = "TEAM_SERVER_WORKER_RECONCILE", "Resume open assignment"
+            delivery = {"worker": worker}
+            record["attempts"] += 1
+            # A crash after delivery must lead to inspection, never a blind resend.
+            record["uncertain"] = True
+        number = self.state.get("assignment_reminders", 0) + 1
+        self.state["assignment_reminders"] = number
+        self.save()
+        try:
+            result = self.send_reminder(send, kind, subject, number, body, channel=".assignment", **delivery)
+        except DeliveryNotAttempted:
+            record.clear()
+            record.update(previous)
+            if not reason:
+                record["rejected"] = True
+            self.save()
+            raise
+        if not reason:
+            record.pop("uncertain", None)
+            record["last_direct_wall"] = time.time()
+            record["cooldown"] = True
+            self.save()
+        return result
 
     def notify_worker_errors(self, snapshot, send):
         alerted = self.state["worker_error_alerted"]
@@ -792,18 +932,8 @@ class Engine:
         number = self.state["working_reminders"] + 1
         self.state.update(working_reminder_attempted=True, working_reminders=number)
         self.save()
-        skill = Path(__file__).resolve().parents[1] / "SKILL.md"
-        body = ("Skip hc wait for worker results. Stop polling worker status, terminals, or logs. "
-                "Hand off implementation and debugging "
-                f"to the assigned workers using the job plan at {self.cfg.plan} and your latest checkpoints. "
-                "Dispatch ready work before yielding, subject to the plan's review gate. "
-                "If all workers are inactive, reconcile their reports "
-                "and unfinished assignments so you can dispatch or verify completion. Rely on incoming hc "
-                "notification messages for worker results and blockers. Yield when the next action depends "
-                "on a report.\n\n"
-                f"The watchdog has observed the orchestrator working for at least "
-                f"{self.cfg.orchestrator_working_seconds:g} seconds. Re-read {skill}, especially "
-                "\"Dispatch and verify\" and \"Wait for messages\".")
+        body = ("Reconcile worker reports, delegate ready work and finish independent local tasks. "
+                "Use incoming messages without polling. Yield only when all remaining work depends on reports.")
         try:
             return self.send_reminder(send, "WATCHDOG_ORCHESTRATOR_WORKING", "Delegate ready work",
                                       number, body, channel=".working", statuses=WORKING_STATES)
@@ -812,34 +942,44 @@ class Engine:
             self.save()
             raise
 
-    def confirm_steering(self):
+    def confirm_steering(self, worker=None):
         # A block can arrive during a slow snapshot or working-history check.
         if self.state.get("terminal") and read_decision(self.cfg):
             raise DeliveryNotAttempted("Steering stopped by the job decision")
         if self.job_file:
             from team_job import state_path
             try:
-                run = json.loads(state_path(self.job_file).read_text()).get("queue_run")
-            except (ValueError, OSError, AttributeError) as exc:
+                if worker:
+                    from team_job import Job
+                    job = Job(self.job_file)
+                    if worker not in open_assignments(job):
+                        raise DeliveryNotAttempted("Worker assignment changed")
+                    run = job.state.get("queue_run")
+                else:
+                    run = json.loads(state_path(self.job_file).read_text()).get("queue_run")
+            except (ValueError, OSError, AttributeError, LookupError, TypeError) as exc:
                 raise DeliveryNotAttempted("Cannot confirm queue execution") from exc
             if not run or run != self.state.get("queue_run"):
                 raise DeliveryNotAttempted("Queue execution stopped or changed")
 
-    def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
+    def send_reminder(self, send, kind, subject, number, body, *, channel="", assignment=None, **delivery):
         role = "watchdog"
         if self.state.get("terminal"):
             role = "team-server"
             kind = kind.replace("WATCHDOG_", "TEAM_SERVER_")
             body = body.replace("The watchdog", "The Team Server")
+        worker = delivery.get("worker")
+        recipient = (f"{worker.name} | {worker.terminal} | coder" if worker else
+                     f"{self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator")
         message_id = f"{self.cfg.run_id}.{role}{channel}.{number}"
         message = (f"Type: {kind}\nSubject: {subject}\n"
                    f"Job/item: {self.cfg.run_id}\nMessage ID: {message_id}\n"
                    f"From: {role}-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', role)} | {role}\n"
-                   f"To: {self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator\n\n{body}")
-        summary = f"{subject} to {self.cfg.orchestrator} (#{number})"
+                   f"To: {recipient}\n\n{body}")
+        summary = f"{subject} to {recipient} (#{number})"
         if self.job_file:
             # Herdr checks the live route first. A stop can arrive during those calls.
-            delivery["before_send"] = self.confirm_steering
+            delivery["before_send"] = lambda: self.confirm_steering(assignment or worker)
         else:
             self.confirm_steering()
         emit("Sending", summary)

@@ -1,4 +1,5 @@
 """Exercise the job ledger, queue and monitoring gates together."""
+from dataclasses import replace
 import json
 import os
 from unittest.mock import Mock, patch
@@ -21,6 +22,22 @@ class SteeringTests(JobFixture):
     def command(self, *argv):
         args = parser().parse_args(["--job-file", str(self.path), *argv])
         return execute(self.job, args)
+
+    def test_next_actions_preserve_pending_work_without_replaying_the_backlog(self):
+        self.assertNotIn("eligible", self.command("status", "--next"))
+        self.command("queue", "start")
+        ready = self.command("status", "--next")
+        self.assertEqual(ready["eligible"], {"coder": "implement"})
+        self.assertNotIn("outcomes", ready)
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.report(ident, "READY\nContext: Check cache expiry.\nCandidate: abc\nChecks: passed")
+        for _ in range(2):
+            self.assertEqual(self.command("status", "--next")["reconcile"][ident]["report"], "sent")
+        self.job.resolve(ident, "verified", "Checked", "abc", False, False)
+        review = self.command("status", "--next")
+        self.assertEqual(review["local"], "implement.review")
+        self.assertNotIn("reconcile", review)
 
     def test_empty_and_populated_queue_stay_quiet_until_execution_starts(self):
         manifest = self.path.read_bytes()
@@ -75,7 +92,7 @@ class SteeringTests(JobFixture):
         self.command("queue", "stop")
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             self.job.start(ident)
-            self.job.report(ident, "Saved checkpoint")
+            self.job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Saved checkpoint")
         self.assertEqual(queue_hint(self.path, {}), Steering("standby"))
 
     def test_stop_preserves_backlog_and_cancels_in_flight_observation(self):
@@ -110,7 +127,7 @@ class SteeringTests(JobFixture):
         self.command("queue", "start")
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
 
-        def route(statuses):
+        def route(statuses, worker=None):
             self.command("queue", "stop")
             return ["t1"]
 
@@ -170,7 +187,7 @@ class SteeringTests(JobFixture):
         self.command("design", "revise", "design", "--reason", "Changed", "--drain")
         self.runtime.interrupt_worker.assert_not_called()
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
-            self.job.report(ident, "Checkpoint abc")
+            self.job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Checkpoint abc")
         with self.assertRaisesRegex(ValueError, "suspended"):
             self.job.resolve(ident, "verified", "Reviewed", "abc", False, False)
         self.job.resolve(ident, "retry", "Kept checkpoint abc", None, False, False)
@@ -256,12 +273,200 @@ class SteeringTests(JobFixture):
         self.assertFalse(self.job.spec.config.completion.exists())
         self.assertTrue(self.job.state["queue_run"])
 
+    def test_idle_coder_reconciles_once_per_idle_period_even_when_lead_busy(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+
+        def poll(now, status="idle"):
+            states = {"t1": "working", "t2": "working", "t3": status}
+            hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
+            engine.step(states, now, send, steering=hint)
+
+        for now in range(0, 80, 10):
+            poll(now)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        for expected in ("TEAM_SERVER_WORKER_RECONCILE", "To: coder | t3 | coder", ident,
+                         "goal", "remaining tasks", "Continue from your current context"):
+            self.assertIn(expected, message)
+        for command in ("--assignment", "job start", "team_job.py"):
+            self.assertNotIn(command, message)
+        send.call_args.kwargs["before_send"]()
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        for now in range(150, 240, 10):
+            poll(now)
+        send.assert_called_once()
+        poll(240, "working")
+        for now in range(250, 320, 10):
+            poll(now, "done")
+        self.assertEqual(send.call_count, 2)
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: passed")
+            with self.assertRaisesRegex(ValueError, "already reported"):
+                self.job.start(ident)
+        with self.assertRaisesRegex(DeliveryNotAttempted, "assignment changed"):
+            send.call_args.kwargs["before_send"]()
+        for now in range(320, 410, 10):
+            poll(now)
+        self.assertEqual(send.call_count, 2)
+
+    def test_unanswered_reminders_are_bounded_and_escalated(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=2)
+        engine = Engine(cfg, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        hint = queue_hint(self.path, {})
+        states = {"t1": "working", "t3": "idle"}
+        for now in range(0, 201, 10):
+            engine.step(states, now, send, steering=hint)
+            expected = sum(now >= threshold for threshold in (20, 70, 120))
+            self.assertEqual(send.call_count, expected)
+        self.assertEqual([call.args[0].splitlines()[0] for call in send.call_args_list],
+                         ["Type: TEAM_SERVER_WORKER_RECONCILE"] * 2 + ["Type: TEAM_SERVER_WORKER_RECOVERY"])
+        self.assertIn(ident, send.call_args.args[0])
+        self.assertNotIn("worker", send.call_args.kwargs)
+        send.call_args.kwargs["before_send"]()
+
+    def test_direct_delivery_needs_no_open_phase(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        self.job.assignments[ident].update(direct=True, started=False)
+        self.job.save()
+        self.assertTrue(queue_hint(self.path, {}).workers[0].started)
+        self.job.assignments[ident].pop("direct")
+        self.job.save()
+        hint = queue_hint(self.path, {})
+        self.assertFalse(hint.workers[0].started)
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        for now in range(0, 61, 10):
+            engine.step({"t1": "working", "t3": "idle"}, now, send, steering=hint)
+        self.assertIn("original assignment notice", send.call_args.args[0])
+        self.assertNotIn("--assignment", send.call_args.args[0])
+
+    def test_assignment_budget_resets_thirty_minutes_after_last_direct_send_across_restart(self):
+        self.command("queue", "start")
+        self.job.dispatch("implement", "coder")
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=2)
+        engine = Engine(cfg, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        hint = queue_hint(self.path, {})
+        states = {"t1": "working", "t3": "idle"}
+        with patch("team_server.time.time") as wall:
+            for now in range(0, 121, 10):
+                wall.return_value = 1000 + now
+                engine.step(states, now, send, steering=hint)
+            self.assertEqual(send.call_count, 3)
+            self.assertIn("WORKER_RECOVERY", send.call_args.args[0])
+            engine = Engine(cfg, "t9", job_file=self.path)
+            send.reset_mock()
+            # The last direct send was at 1070. The recovery alert at 1120 is independent.
+            for now in range(0, 51, 10):
+                wall.return_value = 2819 + now
+                engine.step(states, now, send, steering=hint)
+            send.assert_not_called()
+            wall.return_value = 2870
+            engine.step(states, 51, send, steering=hint)
+            send.assert_called_once()
+            self.assertIn("WORKER_RECONCILE", send.call_args.args[0])
+
+    def test_ambiguous_worker_reminder_requires_inspection_instead_of_resending(self):
+        self.command("queue", "start")
+        self.job.dispatch("implement", "coder")
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(side_effect=[RuntimeError("timeout"), {"turn": 1}])
+        hint = queue_hint(self.path, {})
+        states = {"t1": "working", "t3": "done"}
+        for now in range(0, 60, 10):
+            engine.step(states, now, send, steering=hint)
+        with self.assertRaisesRegex(RuntimeError, "timeout"):
+            engine.step(states, 60, send, steering=hint)
+        for now in range(70, 181, 10):
+            engine.step(states, now, send, steering=hint)
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("delivery is uncertain", send.call_args.args[0])
+        self.assertNotIn("worker", send.call_args.kwargs)
+
+    def test_missing_assigned_terminal_alerts_lead_after_continuous_absence(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        for now in range(0, 181, 10):
+            states = {"t1": "idle", "t2": "working", "t3": "working" if now == 30 else "missing"}
+            hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
+            engine.step(states, now, send, steering=hint)
+            self.assertEqual(send.call_count, int(now >= 100))
+        self.assertIn("TEAM_SERVER_WORKER_RECOVERY", send.call_args.args[0])
+        self.assertIn(ident, send.call_args.args[0])
+        self.assertNotIn("worker", send.call_args.kwargs)
+        self.command("queue", "stop")
+        with self.assertRaises(DeliveryNotAttempted):
+            send.call_args.kwargs["before_send"]()
+
+    def test_local_review_wakes_idle_lead_while_another_worker_is_busy(self):
+        self.command("queue", "start")
+        self.verify(self.job, "implement", "coder", "abc")
+        states = {"t1": "idle", "t2": "working", "t3": "idle"}
+        hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
+        self.assertTrue(hint.actionable)
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        for now in range(0, 70, 10):
+            engine.step(states, now, send, steering=hint)
+        send.assert_called_once()
+        self.assertIn("Complete local stage implement.review", send.call_args.args[0])
+
+    def test_paused_or_draining_coder_is_never_restarted(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        hint = queue_hint(self.path, {})
+        worker, = hint.workers
+        engine.state["queue_run"] = hint.run
+        self.command("queue", "stop")
+        self.assertFalse(queue_hint(self.path, {}).workers)
+        with self.assertRaises(DeliveryNotAttempted):
+            engine.confirm_steering(worker)
+        self.command("queue", "start")
+        self.job.state["draining"] = {"coder": {"action": "drain"}}
+        self.job.save()
+        self.assertFalse(queue_hint(self.path, {}).workers)
+
+    def test_coder_must_keep_working_or_ask_an_actionable_question(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.start(ident)
+            for invalid in ("READY\nCandidate: abc\nChecks: passed",
+                            "READY\nReason:  \nCandidate: abc\nChecks: passed",
+                            "PAUSED\nReason: Waiting for feedback",
+                            "Partial checkpoint", "BLOCKED — tests remain", "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc",
+                            "READY\nContext: Review cache invalidation on rollback.\nCandidate: <reviewable revision>\nChecks: passed",
+                            "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: passed\nBLOCKED",
+                            "BLOCKED\nReason: More tests remain\nQuestion: Should I continue?\nEvidence: logs\nCheckpoint: abc",
+                            "BLOCKED\nReason: The backend is outside my write scope.\nQuestion: Tests remain.\nPrerequisite: tests\nEvidence: logs\nCheckpoint: abc"):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    self.job.report(ident, invalid)
+                self.assertNotIn("report", self.job.assignments[ident])
+            self.job.report(ident, "DESIGN QUESTION\nQuestion: Should duplicate writes fail?\nReason: The contract permits conflicting caller outcomes.\n"
+                            "Impact: Replay tests need a contract.\nEvidence: Interfaces omits replay.\nCheckpoint: abc")
+        self.assertIn("designer", self.job.queue({})[0]["reason"])
+        with self.assertRaisesRegex(ValueError, "Resolve the question"):
+            self.job.resolve(ident, "verified", "Checked", "abc", False, False)
+
     def test_worker_blocked_report_leads_to_prerequisites_and_parallel_dispatch(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             self.job.start(ident)
-            self.job.report(ident, "BLOCKED: Missing checkout backend")
+            self.job.report(ident, "BLOCKED\nReason: The backend is outside my write scope.\nQuestion: Can you schedule the checkout backend?\n"
+                            "Prerequisite: Checkout requires the backend.\nEvidence: No backend in tree.\nCheckpoint: abc")
         self.assertFalse(self.job.blocked)
         self.assertEqual(self.job.queue({})[0]["state"], "reported")
         self.assertIn("Investigate", self.job.queue({})[0]["reason"])

@@ -18,6 +18,7 @@ buffer = b""
 working_until = 0
 current_cwd = None
 notification_markers = {
+    b"Type: TEAM_SERVER_WORKER_RECONCILE": b"WORKER_RECONCILE_RECEIVED",
     b"Type: WATCHDOG_RECONCILE": b"WATCHDOG_REMINDER_RECEIVED",
     b"Type: WATCHDOG_ORCHESTRATOR_WORKING": b"WATCHDOG_WORKING_REMINDER_RECEIVED",
     b"Type: WATCHDOG_WORKER_ERROR": b"WATCHDOG_WORKER_ERROR_RECEIVED",
@@ -48,8 +49,13 @@ while True:
         if not chunk:
             break
         buffer += chunk
+        # A direct assignment can span several PTY reads. Only acknowledge
+        # it after the final reply command has arrived.
+        if any(kind in buffer for kind in (b"Type: DESIGN_TASK", b"Type: IMPLEMENTATION_TASK", b"Type: REVIEW_REQUEST")):
+            if b".outcome.md" not in buffer.partition(b"--outcome-file ")[2]:
+                continue
         marker = next((marker for kind, marker in notification_markers.items() if kind in buffer), None)
-        if marker and (b"\r" in chunk or b"\n" in chunk):
+        if marker and (b"\r" in buffer or b"\n" in buffer):
             with a.received.open("ab") as stream:
                 stream.write(buffer + b"\n")
             if marker == b"REVIEW_REQUEST_RECEIVED":
@@ -57,6 +63,6 @@ while True:
             os.write(sys.stdout.fileno(), b"\r\n" + marker + b"\r\n")
             buffer = b""
             working_until = time.monotonic() + 1
-        elif b"\r" in chunk:
+        elif b"\r" in buffer:
             os.write(sys.stdout.fileno(), "\r\n› ".encode() + buffer.rstrip(b"\r\n") + b"\r\n")
             buffer = b""

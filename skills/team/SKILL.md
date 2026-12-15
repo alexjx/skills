@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Team
 
-For a saved assignment use its opening and reply commands and the [assigned role](#roles). Legacy planners follow [Plan the job](#plan-the-job).
+Work directly from the received assignment and retained context. Use its reply command when handing off. Legacy planners follow [Plan the job](#plan-the-job).
 
 ## Set up or resume a job
 
@@ -41,16 +41,16 @@ On resume reconcile active handoffs, workers and write ownership from `job statu
 
 As orchestrator, run `job queue start` before the first dispatch or an authorized resume. A stopped queue rejects dispatch and assignment retries. If the user stops the queue from the dashboard, respect the pause and wait for permission to resume. Run `job queue stop` when intentionally stopping work. Leave the run active while waiting for reports.
 
-1. Check `job queue list` for reports, priorities, dependencies and eligible slots. Use `job status` for verification stages, local work, pending worker changes and design revisions. Before implementation dispatch, confirm the selected worker can fit the brief, readings and necessary code in context with room to edit and test. Then [prepare and dispatch](references/assignments.md#prepare-and-dispatch) eligible work. Finish local stages you own.
-2. [Resolve handoffs](references/assignments.md#resolve-handoffs). Investigate every worker `BLOCKED` report. After each outcome, dependency change or clarification, refresh `job queue list` and `job status`. Dispatch ready independent work up to the concurrency limit and advance local stages before yielding.
+1. Use incoming reports and server hints first. Check [`job status --next`](references/queue.md) for pending decisions and eligible work. Use the full queue for planning or investigation. Before implementation dispatch, confirm the selected worker can fit the brief, readings and necessary code in context with room to edit and test. Then [prepare and dispatch](references/assignments.md#prepare-and-dispatch) eligible work. Finish local stages you own.
+2. [Resolve handoffs](references/assignments.md#resolve-handoffs). Route each coding worker’s `DESIGN QUESTION` to the designated designer. Investigate every worker `BLOCKED` report. If a worker stopped with authorized steps remaining, resolve as `retry` with the next concrete action and redispatch. On a [worker recovery alert](references/team-server.md#behavior-and-recovery), reconcile the assignment and resume unfinished work. Use newly unlocked stages from the resolution. When the next action is unclear, refresh `job status --next`. Dispatch ready independent work up to the concurrency limit and advance local stages before yielding.
 3. [Review and integrate](references/assignments.md#review-and-integrate) exact revisions. Worker reports are claims. Require independent reviewer checks and verify the integrated behavior against the user's requirements before acceptance. [Close workers and remove managed worktrees](references/assignments.md#close-a-worker) after verified integration and [complete the job](references/team-server.md#stop-on-completion-or-a-human-blocker). Publishing and merging require user authorization.
 
 ## Before declaring a blocker
 
-Trace the missing capability against the user objective, approved architecture and actual code. A worker's brief limits that assignment. The orchestrator owns the whole objective. Decide technical details within those boundaries. Escalate changes to product requirements, major architecture, external commitments or authorization.
+Trace the missing capability against the user objective, approved architecture and actual code. A worker's brief limits that assignment. The orchestrator owns the whole objective. Resolve routine details within those boundaries. Refer unresolved design decisions to the designated designer. Escalate changes to product requirements, major architecture, external commitments or authorization.
 
 If the team can deliver a missing prerequisite within the approved objective, [schedule it and update dependencies](references/queue.md#discover-and-schedule-prerequisites). Keep dependent work waiting and continue independent branches. Reserve a stage block for a specific external resource, permission or human decision. Use the [job-wide blocking gate](references/team-server.md#stop-on-completion-or-a-human-blocker) only after checking every branch, missing prerequisite and authorized alternative.
 
 ## Wait for messages
 
-Register all in-scope implementation jobs in the queue. Run `job queue check` before reporting a finished queue. An empty dispatch list can conceal waiting, deferred, blocked or unreviewed work. Keep the server running for inspection. Use `job server stop` to pause roster polling as well. When progress depends on a worker, yield and resume on a report or [Team Server event](references/team-server.md#behavior-and-recovery). Skip `hc wait`, sleep and polling for worker results.
+Register all in-scope implementation jobs in the queue. Run `job queue check` before reporting a finished queue. An empty dispatch list can conceal waiting, deferred, blocked or unreviewed work. Keep the server running for inspection. Use `job server stop` to pause roster polling as well. Only when every remaining authorized step depends on a worker, yield and resume on a report or [Team Server event](references/team-server.md#behavior-and-recovery). Skip `hc wait`, sleep and polling for worker results.

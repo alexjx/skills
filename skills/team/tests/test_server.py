@@ -246,6 +246,23 @@ class FileTests(unittest.TestCase):
             ["get", "--json", "t1"], ["send", "--json", "--if", "idle", "t1", "reconcile"],
         ])
 
+    def test_worker_reminder_checks_live_labels_workspace_and_status(self):
+        client = w.HC(self.config)
+        worker = w.OpenAssignment("id", "item", "coder", "t3", self.root, "coder", True)
+        key, value = self.config.label.split("=", 1)
+        target = dict(terminal("t3", self.root), labels={key: value, w.ROLE_LABEL: "coder"})
+        for change in ({}, {"labels": {}}, {"status": "working"}, {"foreground": {"cwd": "/"}}):
+            with self.subTest(change=change), patch.dict(w.os.environ, {"HC_TERMINAL_ID": "t9"}), patch.object(
+                    client, "call", side_effect=[{"core": {"id": "test-core"}}, terminal("t9", self.root),
+                                                 target | change, {"turn": 1}]) as call:
+                if change:
+                    with self.assertRaises(w.DeliveryNotAttempted):
+                        client.send("resume", worker=worker)
+                    self.assertEqual(call.call_count, 3)
+                else:
+                    client.send("resume", worker=worker)
+                    self.assertEqual(call.call_args.args[0], ["send", "--json", "--if", "idle", "t3", "resume"])
+
     def test_reminder_refuses_unknown_or_different_current_directory(self):
         client = w.HC(self.config)
         for sender_cwd, target_cwd in [(self.root, self.root / "nested"),
@@ -286,12 +303,11 @@ class FileTests(unittest.TestCase):
         send.assert_called_once()
         message = send.call_args.args[0]
         self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", message)
-        self.assertIn("Skip hc wait for worker results.", message)
-        self.assertIn("Stop polling worker status, terminals, or logs.", message)
-        self.assertIn("Rely on incoming hc notification messages", message)
-        self.assertIn("Hand off", message)
-        self.assertIn("Dispatch ready work before yielding", message)
-        self.assertIn("Re-read", message)
+        self.assertIn("delegate ready work", message)
+        self.assertIn("finish independent local tasks", message)
+        self.assertIn("incoming messages without polling", message)
+        self.assertIn("Yield only when all remaining work depends on reports", message)
+        self.assertNotIn("SKILL.md", message)
         self.assertEqual(send.call_args.kwargs, {"statuses": w.WORKING_STATES})
         self.assertEqual(engine.state["working_reminders"], 1)
         self.assertEqual(engine.state["reminders"], 0)
@@ -769,12 +785,16 @@ class FileTests(unittest.TestCase):
             sent.append(message)
             return {"turn": 1}
         snapshot = {"t1": "done", "t3": "done", "t2": "idle"}
+        steering = w.Steering(hint="Complete local stage cache.review.", actionable=True)
         for now in range(0, 61, 10):
-            engine.step(snapshot, now, send)
+            engine.step(snapshot, now, send, steering=steering)
         self.assertEqual(len(sent), 1)
-        self.assertIn("Monitored workers at the idle check: t2, t3.\n", sent[0])
-        self.assertIn("reconcile every worker", sent[0])
-        self.assertIn(str(self.config.plan), sent[0])
+        body = sent[0].split("\n\n", 1)[1]
+        self.assertTrue(body.startswith(steering.hint))
+        self.assertIn("Workers: t2, t3.", body)
+        self.assertIn("Reconcile reports and checkpoints", body)
+        self.assertIn("Verify the result before recording completion", body)
+        self.assertNotIn(str(self.config.plan), body)
 
     def test_done_send_rechecks_target_without_force(self):
         client = w.HC(self.config)

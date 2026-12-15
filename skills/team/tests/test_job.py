@@ -88,8 +88,8 @@ Prime the cache, update and read the new value. Delete and expect a miss.
     def verify(self, job, item, worker, artifact):
         ident = job.dispatch(item, worker)["message_id"]
         with patch.dict("os.environ", {"HC_TERMINAL_ID": job.terminals[worker]}):
-            job.start(ident)
-            job.report(ident, "Completed and verified")
+            job.report(ident, f"READY\nContext: Review cache invalidation on rollback.\nCandidate: {artifact}\nChecks: tests passed"
+                       if job.spec.items[item].role == "coder" else "Completed and verified")
         job.resolve(ident, "verified", "Evidence inspected", artifact, False, False)
         return ident
 
@@ -97,6 +97,24 @@ Prime the cache, update and read the new value. Delete and expect a miss.
 
 class JobTests(JobFixture):
     legacy = True
+
+    def test_design_question_requires_retry_before_external_stage_block(self):
+        job = self.load()
+        self.verify(job, "design", "designer", str(self.blueprint))
+        ident = job.dispatch("implement", "coder")["message_id"]
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t3"}):
+            job.start(ident)
+            job.report(ident, "DESIGN QUESTION\nQuestion: Should replay reject stale writes?\n"
+                       "Reason: The blueprint leaves replay behavior undefined.\n"
+                       "Impact: The replay assertion depends on the return code.\n"
+                       "Evidence: Store and Interfaces cover only initial writes.\nCheckpoint: abc123")
+        with self.assertRaisesRegex(ValueError, "designer"):
+            job.resolve(ident, "blocked", "Need a decision", None, True, False, prerequisites="Read plan")
+        self.assertNotIn("resolution", job.assignments[ident])
+        self.assertFalse(job.blocked)
+        job.resolve(ident, "retry", "Designer confirmed the customer owns replay policy", None, False, False)
+        job.block_stage("implement", "Customer replay policy required", "Designer checked contract and plan")
+        self.assertIn("implement", self.load().blocked)
 
     def test_dependencies_and_linked_checklist_through_completion_and_recovery(self):
         job = self.load()
@@ -141,7 +159,7 @@ class JobTests(JobFixture):
         self.assertEqual(message.in_response_to, ident)
         self.assertEqual((message.sender.terminal, message.recipient.terminal), ("t2", "t1"))
 
-    def test_open_assignment_supplies_required_guides_and_gates_outcome(self):
+    def test_direct_assignment_includes_guides_and_allows_immediate_reply(self):
         extra = self.project / "task-guide.md"
         extra.write_text("Apply the cache plan.")
         self.manifest["items"]["design"]["skills"] = [str(extra)]
@@ -149,19 +167,64 @@ class JobTests(JobFixture):
         ident = job.dispatch("design", "designer")["message_id"]
         notice = self.runtime.send.call_args.args[2]
         lookup = SimpleNamespace(command="message", message_id=ident)
-        self.assertIn(f"start --assignment {ident}", notice)
-        self.assertNotIn("Action: Design the change", notice)
-        self.assertIn("Action: Design the change", execute(job, lookup)["brief"])
+        self.assertNotIn("start --assignment", notice)
+        self.assertIn("Apply the cache plan.", notice)
+        self.assertIn("Action: Design the change", notice)
+        self.assertEqual(execute(job, lookup), {"text": notice})
+        brief = SimpleNamespace(command="message", message_id=ident, brief=True)
+        self.assertEqual(execute(job, brief), {"brief": job.assignments[ident]["brief"]})
         with self.assertRaisesRegex(ValueError, "assigned Herdr terminal t2"):
             job.start(ident)
-        with self.assertRaisesRegex(ValueError, "must open assignment"):
-            job.resolve(ident, "verified", "Checkpoint verified", "plan.md", True, False)
+        with self.assertRaisesRegex(ValueError, "assigned Herdr terminal t2"):
+            job.report(ident, "Plan ready")
 
         extra.write_text("Later task guide revision.")
         with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
             self.assertEqual(execute(job, lookup), {"text": notice})
-            with self.assertRaisesRegex(ValueError, "load the required guides"):
-                job.report(ident, "Plan ready\n\nSkills read: everything")
+            with self.assertRaisesRegex(ValueError, "terminal t1"):
+                execute(job, brief)
+            job.report(ident, "Plan ready")
+        self.assertTrue(self.load().status()["active"][ident]["started"])
+
+    def test_continuations_send_changes_and_fresh_sessions_get_full_context(self):
+        extra = self.project / "design-rules.md"
+        extra.write_text("Check the cache key.")
+        self.manifest["items"]["design"]["skills"] = [str(extra)]
+        job = self.load()
+
+        def attempt():
+            ident = job.dispatch("design", "designer")["message_id"]
+            sent = self.runtime.send.call_args.args[2]
+            self.assertNotIn("start --assignment", sent)
+            with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+                job.report(ident, "Blueprint ready")
+            job.resolve(ident, "retry", "Clarify TTL", None, False, True)
+            return sent
+
+        first = attempt()
+        second = attempt()
+        self.assertIn("Check the cache key.", first)
+        self.assertNotIn("Check the cache key.", second)
+        self.assertNotIn("Reading:", second)
+        self.assertIn("Clarify TTL", second)
+        self.assertLess(len(second), len(first))
+        extra.write_text("Check cache eviction.")
+        changed = attempt()
+        self.assertIn("Check cache eviction.", changed)
+        self.assertNotIn("roles/designer.md", changed)
+        job.mark_context("designer", None, "New session")
+        fresh = attempt()
+        self.assertIn("roles/designer.md", fresh)
+        self.assertIn("Check cache eviction.", fresh)
+
+    def test_recovery_reads_frozen_guides(self):
+        extra = self.project / "task-guide.md"
+        extra.write_text("Apply the cache plan.")
+        self.manifest["items"]["design"]["skills"] = [str(extra)]
+        job = self.load()
+        ident = job.dispatch("design", "designer")["message_id"]
+        extra.write_text("New version.")
+        with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
             opened = job.start(ident)
             self.assertTrue(opened["guides"][0]["path"].endswith("roles/designer.md"))
             self.assertEqual(opened["guides"][1], {"path": str(extra), "text": "Apply the cache plan."})
@@ -182,6 +245,20 @@ class JobTests(JobFixture):
             with self.assertRaisesRegex(ValueError, "assigned Herdr terminal t1"):
                 job.dispatch("design", "designer")
         self.assertIn("message_id", job.dispatch("design", "designer"))
+
+    def test_role_guides_are_selected_only_by_assigned_role(self):
+        from team_protocol import guide_paths
+        roles = [guide_paths(role)[0] for role in ("coder", "reviewer", "designer", "planner")]
+        extra = self.project / "rules.md"
+        extra.write_text("Project-specific check.")
+        self.manifest["items"]["implement"]["skills"] = list(map(str, [*roles, extra]))
+        job = self.load()
+        self.verify(job, "design", "designer", str(self.blueprint))
+        ident = job.dispatch("implement", "coder")["message_id"]
+        record = job.assignments[ident]
+        self.assertEqual([g["path"] for g in record["guides"]], list(map(str, [roles[0], self.blueprint, extra])))
+        for path in roles[1:]:
+            self.assertNotIn(path.read_text().strip(), record["text"])
 
     def test_coder_opens_verified_blueprint_snapshot_from_independent_designer(self):
         job = self.load()
@@ -417,7 +494,13 @@ class OutcomeTests(JobFixture):
             self.assertNotIn("HTTP", text)
         job.mark_context("check", "implement.review", "Same feature")
         review = job.dispatch("implement.review", "check")["message_id"]
-        self.assertIn("first", job.assignments[review]["brief"])
+        sent = job.assignments[review]["text"]
+        self.assertNotIn("Implementation brief:", sent)
+        self.assertNotIn("Reading:", sent)
+        self.assertIn("Candidate: first", sent)
+        self.assertIn("Review the exact candidate", sent)
+        self.assertIn("READY\nContext: Review cache invalidation on rollback.\nCandidate: first",
+                      job.assignments[review]["brief"])
         job.resolve(review, "retry", "Fix TTL", None, True, False)
         job.reopen("implement", "Fix TTL")
         self.assertIn("implement.approve", job.verified)

@@ -42,6 +42,34 @@ class ProtocolTests(unittest.TestCase):
                                    "--outcome-file", str(self.job.parent / "job-42.review.1.outcome.md")])
         self.assertIn("candidate: Head b01bc1; unit tests pass", message.body)
 
+    def test_direct_handoffs_keep_scope_evidence_updates_and_one_output_path(self):
+        guide = {"path": "/review.md", "text": "Check the revised interface."}
+        action = "Review the diff\nWrite scope: src"
+        fresh = self.assignment(snapshots=[guide], action=action)
+        retained = self.assignment(snapshots=[guide], continuation="prior-1", action=action)
+        for text in (fresh, retained):
+            for expected in ("Workspace: /project with spaces/review", guide["text"], action, "Base 8ad123",
+                             "Head b01bc1; unit tests pass", "Done when: Report the decision and findings"):
+                self.assertIn(expected, text)
+            self.assertEqual(text.count("job-42.review.1.outcome.md"), 1)
+            self.assertEqual(shlex.split(text.splitlines()[-1]), shlex.split(self.assignment().splitlines()[-1]))
+        self.assertIn("Continue from prior-1", retained)
+        for static in ("Herdr core:", "Project prefix:", "Job plan:"):
+            self.assertIn(static, fresh)
+            self.assertNotIn(static, retained)
+
+    def test_direct_coder_continuation_still_validates_the_retained_reply_format(self):
+        args = self.assignment_args | {"recipient": protocol.Endpoint("coder", "t2", "coder")}
+        guide = protocol.REFERENCES / "roles/worker.md"
+        fresh = protocol.render_assignment("IMPLEMENTATION_TASK", **args,
+                                           snapshots=[{"path": str(guide), "text": guide.read_text()}])
+        continued = protocol.render_assignment("IMPLEMENTATION_TASK", **args, snapshots=[], continuation="prior")
+        self.assertIn(guide.read_text().strip(), fresh)
+        self.assertNotIn("Reading:", continued)
+        for text in (fresh, continued):
+            with self.assertRaises(ValueError):
+                protocol.render_report(text, "READY", require_skills_read=False)
+
     def test_assignment_reads_one_role_guide_and_requested_skills(self):
         expected_guides = {
             "coder": "roles/worker.md",
@@ -59,9 +87,35 @@ class ProtocolTests(unittest.TestCase):
                     "skills": [extra_skill, role_guide, extra_skill],
                 }
                 message = protocol.parse_message(protocol.render_assignment(kind, **args))
-                reading = message.body.split("Snapshots supplied by job start:\n", 1)[1].split("\n\n", 1)[0]
+                reading = message.body.split("Assignment readings:\n", 1)[1].split("\n\n", 1)[0]
                 self.assertEqual(reading.splitlines(), [f"- {role_guide}", f"- {extra_skill}"])
                 self.assertTrue(role_guide.is_file())
+
+    def test_worker_guide_examples_match_the_delivered_reply_formats(self):
+        guide = (protocol.REFERENCES / "roles/worker.md").read_text()
+        examples = [block.strip() for block in guide.split("```")[1::2]]
+        self.assertEqual([reply.splitlines()[0] for reply in examples], list(protocol.CODER_FIELDS))
+        for reply in examples:
+            status, *lines = reply.splitlines()
+            with self.subTest(status=status):
+                protocol.validate_coder_reply(reply)
+                for index in range(len(lines)):
+                    with self.assertRaises(ValueError):
+                        protocol.validate_coder_reply("\n".join([status, *lines[:index], *lines[index + 1:]]))
+        with self.assertRaises(ValueError):
+            protocol.validate_coder_reply(examples[0].replace("Context:", "Reason:"))
+
+    def test_coder_rejects_obvious_non_answers_and_requests_to_continue(self):
+        ready = "READY\nContext: Review replay behavior\nCandidate: abc123\nChecks: tests failed then passed on rerun"
+        blocked = ("BLOCKED\nReason: I still need to write tests\nQuestion: Should I continue?\n"
+                   "Prerequisite: more tests\nEvidence: TODO\nCheckpoint: abc")
+        protocol.validate_coder_reply(ready)
+        for invalid in (ready.replace("Review replay behavior", "unfinished"), ready.replace("abc123", "none"),
+                        ready.replace("tests failed then passed on rerun", "not run"),
+                        blocked.replace("TODO", "Read the plan"), blocked.replace("Should I continue?", "What is missing?")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                protocol.validate_coder_reply(invalid)
+        protocol.validate_coder_reply("READY\nCandidate: none\nChecks: not run", version=1)
 
     def test_scoped_blueprint_preserves_shared_and_selected_subtrees(self):
         preamble = "Pinned baseline\n"

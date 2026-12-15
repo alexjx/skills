@@ -2,6 +2,8 @@
 
 The user designates the reviewer, who owns both review and integration. Personally check the brief, review the candidate, integrate the approved revision, and verify the result. Do not delegate review or integration to coding workers. Route requested code fixes through the orchestrator to the original worker or a replacement with the verified checkpoint, then personally review and integrate the revised candidate.
 
+Complete all independent checks in the assigned stage before reporting findings. Route unresolved design decisions through the orchestrator to the designer.
+
 ## Before implementation dispatch
 
 1. Compare the draft brief against the original user instructions and approved decisions, including when you wrote the brief yourself. Trace each applicable instruction to an implementation step or constraint and a check. Use the user's exact wording when the behavior or content depends on it.

@@ -8,6 +8,8 @@ Use this skill's script with an absolute manifest path. Examples abbreviate this
 uv run --no-project /abs/skills/team/scripts/team_job.py --job-file /project/.agents/tasks/job-42/job.json
 ```
 
+CLI output is compact JSON. For indented output, put `--pretty` before the subcommand.
+
 Create the Markdown plan in the project. Keep job files outside worker write scopes. Initialize from the designated orchestrator terminal.
 
 ```sh
@@ -72,7 +74,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
 
 Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a named worker retain that constraint until their briefs are replaced. Keep concurrent writers in separate worktrees within the project. Set `max_parallel` for delegated assignments.
 
-Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required readings. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
+Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required task readings. Role guides follow assigned duties automatically. A coder gets the worker guide. A lead who owns design and review gets both guides. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
 For version 4, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
 
@@ -96,7 +98,7 @@ Replace example template names with approved entries from `job templates`. Herdr
 
 ## Assignment timing
 
-The ledger records `dispatched_at`, `started_at`, `reported_at` and `resolved_at` in Unix milliseconds on each delegated assignment as events occur. Reopening the same brief or retrying message delivery preserves the original timestamps. Rework dispatched as a new assignment gets its own timestamps. Locally recorded stages have only a resolution time. The [dashboard](team-server.md) uses these optional fields without backfilling older records.
+The ledger records `dispatched_at`, `started_at`, `reported_at` and `resolved_at` in Unix milliseconds on each delegated assignment as events occur. For direct assignments, the start time is confirmed delivery, an estimate of when work begins. Older assignments record the explicit opening time. Recovering a brief preserves its original timestamps. Rework dispatched as a new assignment gets its own timestamps. Locally recorded stages have only a resolution time. The [dashboard](team-server.md) uses these optional fields without backfilling older records.
 
 ## Work item sizing
 

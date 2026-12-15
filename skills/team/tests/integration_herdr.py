@@ -183,7 +183,7 @@ def run():
     working_start = len(received.read_bytes())
     report = f'<hc from="{agents[1]} worker">Review is ready</hc>'
     hc("send", "--if", "working", agents[0], report)
-    assert f"› {report}" in hc("read", "--json", agents[0])["text"]
+    expect_screen(agents[0], f"› {report}")
     working_watcher = launch("working-watchdog", [sys.executable, str(SCRIPT), "run", "--config", str(working_config)])
     hc("wait", working_watcher, "--timeout", "4")
     working_state = json.loads(Path(working_cfg["state"]).read_text())
@@ -298,7 +298,7 @@ def run_job_cli(*, combined=False):
     assert spec["version"] == 4
     if combined:
         config = Path(spec["server_config"])
-        config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5)))
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5, idle_seconds=3)))
         initial = job("server", "start")
         terminals.append(initial["terminal"])
         assert initial["ready"] and initial["steering"] == "standby", initial
@@ -426,17 +426,24 @@ def run_job_cli(*, combined=False):
         wait_state(worker, "idle", cwd=folder / role)
         job("context", role, "--fresh", "--evidence", "Synthetic worker started in an empty context")
 
-    def open_assignment(item, role, marker):
+    def receive_assignment(item, role, marker):
         assignment = job("dispatch", item, "--to", role)["message_id"]
         worker = workers[role]
         if role == "reviewer":
             marker += " " + assignment
         expect_screen(worker, marker)
-        assert assignment.encode() in (folder / role / "received").read_bytes()
-        notice = job("message", assignment)["text"]
-        assert "Action:" not in notice
-        opened = json.loads(command(shlex.split(notice.splitlines()[-1]), caller=worker))
-        return assignment, opened
+        text = job("message", assignment)["text"]
+        received = (folder / role / "received").read_text()
+        assert text in received, f"Incomplete delivery of {assignment}"
+        assert f"Message ID: {assignment}" in text and "Action:" in text
+        assert "start --assignment" not in text
+        if role != "reviewer" or item == "implement.approve":
+            guide = "worker" if role == "coder" else role
+            path = JOB_SCRIPT.parents[1] / "references" / "roles" / f"{guide}.md"
+            assert path.read_text().strip() in text, f"Missing inline {guide} guide"
+        reply = shlex.split(text.splitlines()[-1])
+        assert reply[-5:-1] == ["report", "--assignment", assignment, "--outcome-file"]
+        return assignment, text, reply
 
     def review(item, artifact, evidence):
         if combined:
@@ -445,11 +452,9 @@ def run_job_cli(*, combined=False):
         reviewer = workers["reviewer"]
         wait_state(reviewer, "idle")
         job("context", "reviewer", "--item", item, "--evidence", "Reviewer ready for this handoff")
-        assignment, opened = open_assignment(item, "reviewer", "REVIEW_REQUEST_RECEIVED")
-        assert opened["guides"][0]["path"].endswith("roles/reviewer.md")
+        assignment, text, reply = receive_assignment(item, "reviewer", "REVIEW_REQUEST_RECEIVED")
         if item == "implement.integrate":
-            assert f"Write scope: {folder / 'reviewer'}" in opened["assignment"]
-        reply = shlex.split(opened["assignment"].splitlines()[-1])
+            assert f"Write scope: {folder / 'reviewer'}" in text
         Path(reply[-1]).write_text(f"{artifact} {evidence}\n")
         assert json.loads(command(reply, caller=reviewer))["message_id"] == f"{assignment}.report"
         job("resolve", assignment, "verified", "--artifact", artifact, "--evidence", evidence)
@@ -471,10 +476,8 @@ Check that --limit 0 exits with status 2.
         job("record-blueprint", "design", "--artifact", str(blueprint), "--evidence", "Verified local blueprint")
     else:
         assert job("status")["ready"] == {"design": ["designer"]}
-        design, opened_design = open_assignment("design", "designer", "DESIGN_TASK_RECEIVED")
-        assert opened_design["guides"][0]["path"].endswith("roles/designer.md")
-        assert "Action: Return the blueprint" in opened_design["assignment"]
-        design_reply = shlex.split(opened_design["assignment"].splitlines()[-1])
+        design, text, design_reply = receive_assignment("design", "designer", "DESIGN_TASK_RECEIVED")
+        assert "Action: Return the blueprint" in text
         Path(design_reply[-1]).write_text(f"Artifact {blueprint}\n")
         delivered = json.loads(command(design_reply, caller=workers["designer"]))
         assert delivered["message_id"] == f"{design}.report"
@@ -496,10 +499,14 @@ Check that --limit 0 exits with status 2.
     review("implement.approve", "implement", "Approved the implementation brief")
     assert job("status")["ready"] == {"implement": ["coder"]}
     assert job("queue", "list")["queue"][0]["eligible"] == ["coder"]
-    implementation, opened_code = open_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
-    assert opened_code["guides"][1] == {"path": str(blueprint), "text": blueprint.read_text()}
-    code_reply = shlex.split(opened_code["assignment"].splitlines()[-1])
-    Path(code_reply[-1]).write_text("Candidate abc123\n")
+    implementation, text, code_reply = receive_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
+    assert str(blueprint) in text and blueprint.read_text().strip() in text
+    if combined:
+        expect_screen(workers["coder"], "WORKER_RECONCILE_RECEIVED")
+        reminder = (folder / "coder" / "received").read_bytes().split(b"Type: TEAM_SERVER_WORKER_RECONCILE", 1)[1]
+        assert b"Continue" in reminder
+        wait_state(workers["coder"], "idle")
+    Path(code_reply[-1]).write_text("READY\nContext: Review cache invalidation on rollback.\nCandidate: abc123\nChecks: unit tests passed\n")
     assert json.loads(command(code_reply, caller=workers["coder"]))["message_id"] == f"{implementation}.report"
     job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
     review("implement.review", "abc123", "Approved exact candidate abc123")
@@ -534,8 +541,8 @@ Check that --limit 0 exits with status 2.
         assert "watchdog-job" not in hc("get", lead)["labels"]
         assert job("server", "shutdown")["state"] == "finished"
     print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],
-                      "checks": ["design staffing", "verified blueprint delivered at coder start",
-                                 "role guides and assignment opening", "generated reply", "item verification",
+                      "checks": ["design staffing", "verified blueprint delivered at dispatch",
+                                 "inline role guides and direct assignment delivery", "generated reply", "item verification",
                                  "brief approval", "candidate review", "integration", "idempotent checklist scaffold",
                                  "worker release", "job completion", "orchestrator label release",
                                  "Team Server pause and resume", "TUI inspection", "persistent dashboard"]}))

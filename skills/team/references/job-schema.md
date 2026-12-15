@@ -94,6 +94,10 @@ Replace example template names with approved entries from `job templates`. Herdr
 
 `job status` counts integrated outcomes and shows each unfinished outcome's first outstanding stage. `ready` lists dispatch options, `local` lists orchestrator duties. Verified stage commands return `unlocked` for stages whose dependencies just cleared. Check worker availability before dispatch. When `check_context` appears, inspect the terminal and verify the context for that stage. Use `job item <stage>` for dependencies and brief details, `job status --full` for worker context, eligibility reasons and evidence. Use `job sync-checklist` to project verified stages onto linked rows. The orchestrator checks unlinked requirements separately.
 
+## Assignment timing
+
+The ledger records `dispatched_at`, `started_at`, `reported_at` and `resolved_at` in Unix milliseconds on each delegated assignment as events occur. Reopening the same brief or retrying message delivery preserves the original timestamps. Rework dispatched as a new assignment gets its own timestamps. Locally recorded stages have only a resolution time. The [dashboard](team-server.md) uses these optional fields without backfilling older records.
+
 ## Work item sizing
 
 The orchestrator owns assignment sizing as part of planning. Minimize the number of handoffs required to deliver independently verified work within the team's implementation and review capacity. Choose the largest cohesive assignment that one worker can independently implement, test and correct, and that the reviewer can reliably assess.

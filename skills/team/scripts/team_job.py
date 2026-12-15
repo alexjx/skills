@@ -177,7 +177,7 @@ class Job:
         self.verify_workspace(record["worker"], recipient.terminal)
         if not record["started"]:
             self.require_running()
-            record["started"] = True
+            record.update(started=True, started_at=time.time_ns() // 1_000_000)
             if record["delivery"] == "uncertain":
                 record.update(delivery="observed", delivery_evidence="Assigned worker opened the assignment")
             self.save()
@@ -472,6 +472,7 @@ class Job:
                                     done_when=item.done_when, skills=[Path(guide["path"]) for guide in guides[1:]],
                                     dependencies=dependencies, follows=follows)
         record = {"text": render_start_request(message, self.path), "brief": message,
+                  "dispatched_at": time.time_ns() // 1_000_000,
                   "guides": guides, "started": False, "item": item_id, "worker": worker,
                   "workspace": str(slot.workspace), "writes": item.writes,
                   "item_fingerprint": fingerprint(item), "slot_fingerprint": fingerprint(slot)}
@@ -513,6 +514,7 @@ class Job:
         if "resolution" in assignment:
             raise ValueError(f"Assignment {ident} is closed")
         report = {"text": text}
+        assignment["reported_at"] = time.time_ns() // 1_000_000
         assignment["report"] = report
         return self.deliver(report, quiet=False)
 
@@ -578,6 +580,7 @@ class Job:
                       "artifact": artifact, "progress": progress or decision == "verified"}
         if decision == "blocked":
             resolution["prerequisites"] = nonempty(prerequisites, "prerequisite investigation (--prerequisites)")
+        record["resolved_at"] = time.time_ns() // 1_000_000
         record["resolution"] = resolution
         if blueprint is not None:
             record["blueprint"] = blueprint
@@ -642,7 +645,7 @@ class Job:
             artifact = record["blueprint"]["path"]
         resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
                       "artifact": artifact, "progress": True}
-        self.assignments[ident] = {**record, "resolution": resolution}
+        self.assignments[ident] = {**record, "resolution": resolution, "resolved_at": time.time_ns() // 1_000_000}
         self.verified[item_id] = {**resolution, "assignment": ident}
         self.save()
         return self.resolution_result(item_id, resolution)

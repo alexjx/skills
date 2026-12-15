@@ -49,10 +49,15 @@ def state_times(since_ms, now_ms):
     if type(since_ms) is not int or not 0 < since_ms <= now_ms:
         return "-", "-"
     since = time.strftime("%H:%M:%S", time.localtime(since_ms / 1000))
-    hours, rest = divmod((now_ms - since_ms) // 1000, 3600)
+    return since, duration(now_ms - since_ms)
+
+
+def duration(ms):
+    if ms is None:
+        return "-"
+    hours, rest = divmod(ms // 1000, 3600)
     minutes, seconds = divmod(rest, 60)
-    elapsed = f"{hours:02}:{minutes:02}:{seconds:02}" if hours < 100 else f"{hours // 24}d {hours % 24:02}h"
-    return since, elapsed
+    return f"{hours:02}:{minutes:02}:{seconds:02}" if hours < 100 else f"{hours // 24}d {hours % 24:02}h"
 
 
 def column(text, width):
@@ -139,11 +144,43 @@ def matches(item, name, query):
     return any(query in text.casefold() for text in (name, item.context, item.action, item.done_when))
 
 
-def queue_columns(width, worker_width, state, worker, reason):
-    if width < 41:
+def interval(start, end):
+    if type(start) is int and type(end) is int and 0 < start <= end:
+        return end - start
+    return None
+
+
+def task_times(assignments, now_ms):
+    """Sum worker intervals by stage. Never present partial history as a total."""
+    totals = {}
+    for record in assignments.values():
+        if record.get("started") is False:
+            continue
+        item = record["item"]
+        end = record.get("reported_at")
+        if "report" not in record and "resolution" not in record:
+            end = now_ms
+        spent = interval(record.get("started_at"), end)
+        previous = totals.get(item, 0)
+        totals[item] = previous + spent if previous is not None and spent is not None else None
+    return totals
+
+
+def assignment_timing(record):
+    dispatched, started = record.get("dispatched_at"), record.get("started_at")
+    reported, resolved = record.get("reported_at"), record.get("resolved_at")
+    return (f"Dispatch delay {duration(interval(dispatched, started))}  "
+            f"Worker time {duration(interval(started, reported))}\n"
+            f"Resolution delay {duration(interval(reported, resolved))}  "
+            f"Total {duration(interval(dispatched, resolved))}")
+
+
+def queue_columns(space, worker_width, state, worker, elapsed, reason):
+    if space < 20:
         return state
-    detail = reason if width >= 56 else ""
-    return f"{state:<10}  {column(worker or '-', worker_width)}  {detail or ''}".rstrip()
+    owner = column(worker or "-", worker_width) + "  " if space >= 22 + worker_width else ""
+    detail = reason if space >= 28 + worker_width else ""
+    return f"{state:<10}  {owner}{elapsed:<8}  {detail or ''}".rstrip()
 
 
 def message_body(text):
@@ -244,6 +281,8 @@ def sections(job, section, name, raw):
         elif record["item"] not in items:
             continue
         yield None, f"{ident}  /  {record['worker']}"
+        if not raw and "dispatched_at" in record:
+            yield "Timing", assignment_timing(record)
         if resolution := record.get("resolution"):
             verdict = resolution["decision"]
             if verdict == "verified" and job.verified.get(record["item"], {}).get("assignment") != ident:
@@ -417,15 +456,18 @@ class View:
         rows.append((summary, "1;36"))
         # Measure across the whole filtered queue so scrolling never shifts the columns.
         longest = max((len(row["item"]) for row in tasks), default=0)
-        name_width = max(5, width - 14) if width < 41 else min(max(16, longest), 42, width * 2 // 5)
+        name_width = max(5, width - 14) if width < 41 else min(max(10, longest), 42, width * 2 // 5)
         worker_width = min(16, width // 5, max(8, max(map(len, agents), default=0)))
-        labels = queue_columns(width, worker_width, "STATE", "WORKER", "DETAIL")
+        space = width - name_width - 4
+        times = task_times(job.assignments, time.time_ns() // 1_000_000)
+        labels = queue_columns(space, worker_width, "STATE", "WORKER", "ELAPSED", "DETAIL")
         if headers:
             rows.append((f"  {'TASK':<{name_width}}  {labels}", "1"))
         for row in visible:
             selected = self.on_queue and self.queue.name == row["item"]
             name = column(row["item"], name_width)
-            label = queue_columns(width, worker_width, row["state"], row["worker"], row["reason"])
+            label = queue_columns(space, worker_width, row["state"], row["worker"],
+                                  duration(times.get(row["item"])), row["reason"])
             prefix = f"{'> ' if selected else '  '}{name}  "
             rows.append(StateLabel(label, row["state"]).row(prefix, "0"))
         if not tasks:

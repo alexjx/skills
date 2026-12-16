@@ -9,6 +9,8 @@ from team_queue import deferred_reason, stage_action
 
 
 class QueueTests(JobFixture):
+    version = 4
+
     def setUp(self):
         super().setUp()
         self.cli = parser()

@@ -13,6 +13,7 @@ import time
 import tty
 import unicodedata
 
+from team_efficiency import efficiency
 from team_queue import queue_summary
 from team_protocol import blueprint_lines, parse_message
 
@@ -243,7 +244,40 @@ def brief_sections(text):
         yield "Verified prerequisites", prerequisites
 
 
+def efficiency_sections(report):
+    def number(value):
+        return "-" if value is None else f"{value:,.2f}" if isinstance(value, float) else f"{value:,}"
+
+    def counts(values):
+        return ", ".join(f"{key} {value}" for key, value in values.items()) or "none"
+
+    tokens, guides, wait = report["tokens"], report["guides"], report["redispatch"]
+    yield None, "Delivery"
+    yield "", f"Integrated {report['accepted_outcomes']}    Wall time {duration(report['wall_clock_ms'])}"
+    yield "", (f"Handoffs {report['handoffs']}    Per outcome {number(report['handoffs_per_accepted_outcome'])}\n"
+               f"Redispatch wait {duration(wait['wait_ms'])} across {wait['intervals']} retries "
+               f"({wait['unmeasured_intervals']} unmeasured)")
+    yield "", f"Retries by reason    {counts(report['retry_reasons'])}"
+    yield "", f"Review returns {report['review_findings']}    Reopens    {counts(report['reopened_outcomes'])}"
+    yield None, "Worker readings"
+    yield "", (f"Characters {guides['characters']:,}    Repeated {guides['repeated_characters']:,}    "
+               f"Unmeasured assignments {guides['unmeasured_assignments']}")
+    yield None, "Tokens"
+    yield "", (f"Leader {number(tokens['leader'])}    Workers {number(tokens['workers'])}\n"
+               f"Total {number(tokens['total'])}    Per outcome {number(tokens['per_accepted_outcome'])}")
+    for label, key in (("Missing", "missing_slots"), ("Stale", "stale_slots")):
+        if tokens[key]:
+            yield "", label + "    " + ", ".join(tokens[key])
+
+
 def sections(job, section, name, raw):
+    if section == "Efficiency":
+        report = efficiency(job)
+        if raw:
+            yield "", json.dumps(report, indent=2, ensure_ascii=False)
+        else:
+            yield from efficiency_sections(report)
+        return
     items = set()
     if section == "Agents":
         slot = job.spec.slots[name]
@@ -290,6 +324,10 @@ def sections(job, section, name, raw):
             verdict = resolution["decision"]
             if verdict == "verified" and job.verified.get(record["item"], {}).get("assignment") != ident:
                 verdict = "previously verified"
+            if reason := resolution.get("retry_reason"):
+                verdict += "  /  " + reason
+            if diagnosis := resolution.get("diagnosis"):
+                yield "Diagnosis", diagnosis
             yield f"Decision  /  {verdict}  {resolution.get('artifact') or ''}".rstrip(), resolution["evidence"]
         else:
             yield "", f"Assignment  {record['delivery']}"
@@ -366,6 +404,7 @@ class View:
         self.searching = False
         self.query = ""
         self.inspect = False
+        self.show_efficiency = False
         self.offset = 0
         self.page = None
         self.lines = []
@@ -402,7 +441,8 @@ class View:
             # Keep an open task readable when it finishes, but close a withdrawn row.
             cursor = self.queue if self.on_queue else self.roster
             exists = any(row["item"] == cursor.name for row in tasks) if self.on_queue else cursor.name in agents
-            if key in (b"\x1b", b"q") or not exists:
+            if key in (b"\x1b", b"q") or not (exists or self.show_efficiency):
+                self.show_efficiency = False
                 self.inspect, self.offset, self.page = False, 0, None
                 key = b""
         title = StateLabel(status, status).row(f"Team Server   {job.spec.job_id}   /   ", "1;36")
@@ -410,6 +450,9 @@ class View:
         if not self.inspect:
             key = self.search(key)
             body, footer = self.overview(job, agents, tasks, width, available, key)
+            if key == b"e":
+                self.inspect = self.show_efficiency = True
+                self.raw = False
             if key in (b"\r", b"\n") and (self.queue if self.on_queue else self.roster).name:
                 self.inspect = True
         if self.inspect:
@@ -478,9 +521,9 @@ class View:
             rows.append((f"  {empty}", "0"))
 
         toggle = "hide finished" if self.show_finished else "show finished"
-        footer = f"Tab section   Enter inspect   / search   f {toggle}   PgUp/PgDn"
-        if width < 58:
-            footer = "Tab  Enter  / find  f finished"
+        footer = f"Tab  Enter inspect  e efficiency  / search  f {toggle}"
+        if width < 76:
+            footer = "Tab  Enter  e stats  / find  f finished"
         if self.searching:
             footer = f"/{self.query}▏   Enter apply   Esc clear"
         elif self.query:
@@ -490,7 +533,10 @@ class View:
         return rows, footer
 
     def reader(self, job, agents, tasks, width, available, key):
-        if self.on_queue:
+        if self.show_efficiency:
+            section, name = "Efficiency", "Efficiency"
+            label, reason = StateLabel(job.spec.job_id, ""), ""
+        elif self.on_queue:
             name = self.queue.name
             section = "Outcomes" if name in job.spec.outcomes else "Items"
             task = next(row for row in tasks if row["item"] == name)
@@ -504,7 +550,7 @@ class View:
             self.raw = not self.raw
             self.offset = 0
         page = job, section, name, width, self.raw
-        if (page, reason) != self.page:
+        if self.show_efficiency or (page, reason) != self.page:
             self.lines, self.anchors = details(*page)
             if reason:
                 prefix = [(line, "1") for line in wrap(reason, width, words=True)]

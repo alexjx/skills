@@ -56,6 +56,17 @@ class LegacyDashboardTests(JobFixture):
 
 
 class DashboardTests(JobFixture):
+    def test_efficiency_reader_shows_coverage_and_raw_report(self):
+        job = self.load()
+        view = View()
+        args = job, {}, "monitoring", "", (96, 30)
+        frame = "\n".join(view.render(*args, b"e"))
+        self.assertIn("Integrated 0", frame)
+        self.assertIn("Missing    lead", frame)
+        self.assertIn('"accepted_outcomes": 0', "\n".join(view.render(*args, b"r")))
+        self.assertIn("Queue", "\n".join(view.render(*args, b"\x1b")))
+
+
     def test_agent_clocks_show_local_start_and_elapsed_across_resizes(self):
         job = self.load()
         view = View()
@@ -81,7 +92,6 @@ class DashboardTests(JobFixture):
     def test_queue_clock_accumulates_attempts_and_stops_at_report(self):
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
-        job.record_local("implement.approve", "implement", "Approved brief", "reviewer")
 
         def clock(seconds):
             return patch("time.time_ns", return_value=seconds * 1_000_000_000)
@@ -108,7 +118,7 @@ class DashboardTests(JobFixture):
                 job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: aaa\nChecks: tests passed — First attempt")
         self.assertEqual(elapsed(116), "00:00:10")
         with clock(117):
-            job.resolve(ident, "retry", "Correct the candidate", None, False, True)
+            job.resolve(ident, "retry", "Correct the candidate", None, False, True, retry_reason="review")
         history = "\n".join(line for line, _ in details(self.load(), "Outcomes", "implement")[0])
         for label in ("Dispatch delay 00:00:02", "Worker time 00:00:10",
                       "Resolution delay 00:00:05", "Total 00:00:17"):
@@ -163,7 +173,6 @@ class DashboardTests(JobFixture):
     def test_reports_are_distinct_from_review_and_integration(self):
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
-        job.record_local("implement.approve", "implement", "Approved brief", "reviewer")
         ident = job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             job.ack(ident)
@@ -204,7 +213,7 @@ class DashboardTests(JobFixture):
         job = self.load()
         for name, outcome in list(job.spec.outcomes.items())[:-1]:
             job.verified.update(dict.fromkeys(outcome.stages.values(), {}))
-        job.blocked["task-99.approve"] = "Missing contract"
+        job.blocked["task-99"] = "Missing contract"
         view = View()
 
         def render(key=b""):

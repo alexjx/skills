@@ -16,6 +16,8 @@ from team_server import AgentObservation, read_decision, write_decision
 
 class JobFixture(unittest.TestCase):
     legacy = False
+    version = 5
+
     def setUp(self):
         caller = patch.dict("os.environ", {"HC_TERMINAL_ID": "t1"})
         caller.start()
@@ -52,6 +54,10 @@ Prime the cache, update and read the new value. Delete and expect a miss.
         with patch("team_job.discover_core", return_value="test-core"), patch("team_job.Runtime", return_value=self.runtime):
             init(args, self.path)
         self.manifest = json.loads(self.path.read_text())
+        if not self.legacy and self.version == 4:
+            self.manifest["version"] = 4
+            ledger = state_path(self.path)
+            ledger.write_text(json.dumps({**json.loads(ledger.read_text()), "version": 4}))
         self.manifest.update(designer="designer", reviewer="lead")
         self.manifest["slots"].update({
             "designer": {"role": "designer", "workspace": str(self.project)},
@@ -99,23 +105,19 @@ Prime the cache, update and read the new value. Delete and expect a miss.
 class JobTests(JobFixture):
     legacy = True
 
-    def test_design_question_requires_retry_before_external_stage_block(self):
+    def test_saved_design_question_can_be_retried_without_a_designer_handoff(self):
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
         ident = job.dispatch("implement", "coder")["message_id"]
         with patch.dict("os.environ", {"HC_TERMINAL_ID": "t3"}):
-            job.start(ident)
-            job.report(ident, "DESIGN QUESTION\nQuestion: Should replay reject stale writes?\n"
-                       "Reason: The blueprint leaves replay behavior undefined.\n"
-                       "Impact: The replay assertion depends on the return code.\n"
-                       "Evidence: Store and Interfaces cover only initial writes.\nCheckpoint: abc123")
-        with self.assertRaisesRegex(ValueError, "designer"):
+            job.ack(ident)
+            job.report(ident, "READY\nContext: Replay defaults\nCandidate: abc\nChecks: passed")
+        report = job.assignments[ident]["report"]
+        report["text"] = report["text"].replace("READY\n", "DESIGN QUESTION\n")
+        with self.assertRaisesRegex(ValueError, "legacy question"):
             job.resolve(ident, "blocked", "Need a decision", None, True, False, prerequisites="Read plan")
-        self.assertNotIn("resolution", job.assignments[ident])
-        self.assertFalse(job.blocked)
-        job.resolve(ident, "retry", "Designer confirmed the customer owns replay policy", None, False, False)
-        job.block_stage("implement", "Customer replay policy required", "Designer checked contract and plan")
-        self.assertIn("implement", self.load().blocked)
+        job.resolve(ident, "retry", "Use the existing contract", None, False, False, retry_reason="authority")
+        self.assertIn("implement", job.status()["ready"])
 
     def test_dependencies_and_linked_checklist_through_completion_and_recovery(self):
         job = self.load()
@@ -194,6 +196,33 @@ class JobTests(JobFixture):
             job.report(ident, "Plan ready")
         self.assertTrue(self.load().status()["active"][ident]["started"])
 
+    def test_retained_leader_can_skip_guides_and_recover_after_loss(self):
+        job = self.load()
+        self.assertEqual(job.start(retained=True)["guides"], [])
+        self.assertTrue(job.start()["guides"])
+        job.state["orchestrator_guides"] = "old"
+        self.assertTrue(job.start(retained=True)["guides"])
+
+    def test_retained_readings_survive_a_gap_and_recovery_is_measured(self):
+        extra = self.project / "rules.md"
+        extra.write_text("Require rollback.")
+        for readings in ([str(extra)], [], [str(extra)]):
+            self.manifest["items"]["design"]["skills"] = readings
+            job = self.load()
+            ident = job.dispatch("design", "designer")["message_id"]
+            record = job.assignments[ident]
+            with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
+                job.ack(ident)
+                if "Reuse retained readings" in record["text"]:
+                    self.assertEqual(record["guide_chars"], 0)
+                    self.assertNotIn("Require rollback.", record["text"])
+                    opened = job.start(ident)
+                    self.assertEqual(record["repeated_guide_chars"], sum(len(g["text"]) for g in opened["guides"]))
+                job.report(ident, "Blueprint ready")
+            job.resolve(ident, "retry", "Review updates", None, False, True, retry_reason="review")
+        self.assertIn("Reuse retained readings", record["text"])
+        self.assertGreater(self.load().assignments[ident]["repeated_guide_chars"], 0)
+
     def test_continuations_send_changes_and_fresh_sessions_get_full_context(self):
         extra = self.project / "design-rules.md"
         extra.write_text("Check the cache key.")
@@ -207,7 +236,7 @@ class JobTests(JobFixture):
             with patch.dict("os.environ", {"HC_TERMINAL_ID": "t2"}):
                 job.ack(ident)
                 job.report(ident, "Blueprint ready")
-            job.resolve(ident, "retry", "Clarify TTL", None, False, True)
+            job.resolve(ident, "retry", "Clarify TTL", None, False, True, retry_reason="review")
             return sent
 
         first = attempt()
@@ -369,6 +398,7 @@ class JobTests(JobFixture):
 
 
 class OutcomeTests(JobFixture):
+    version = 4  # Compatibility with jobs that include a brief approval stage.
     def test_init_and_start_with_missing_orchestrator_foreground(self):
         path = self.project / "new.json"
         args = SimpleNamespace(id="new", orchestrator="lead", project=self.project,
@@ -510,7 +540,7 @@ class OutcomeTests(JobFixture):
         self.assertIn("Review the exact candidate", sent)
         self.assertIn("READY\nContext: Review cache invalidation on rollback.\nCandidate: first",
                       job.assignments[review]["brief"])
-        job.resolve(review, "retry", "Fix TTL", None, True, False)
+        job.resolve(review, "retry", "Fix TTL", None, True, False, retry_reason="review")
         job.reopen("implement", "Fix TTL")
         self.assertIn("implement.approve", job.verified)
         self.verify(job, "implement", "coder", "second")

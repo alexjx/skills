@@ -16,7 +16,7 @@ Create the Markdown plan in the project. Keep job files outside worker write sco
 job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md --orchestrator lead --terminal t58
 ```
 
-At setup, declare role owners, approved [templates](workers.md), designs and initial implementation briefs in the manifest. Run `job start`, then `job scaffold` to append missing stage checklist links and `job lint` to validate. Rerun `job start` if you add local design readings. Use the [queue commands](queue.md) for subsequent tasks backed by verified blueprints. Preserve user acceptance checks as separate plan rows.
+At setup, declare role owners, approved [templates](workers.md), designs and initial implementation briefs in the manifest. Run `job start`, then `job scaffold` to append missing stage checklist links and `job lint` to validate. Use `job start --retained` in the same leader session to skip unchanged guides. Use plain `job start` after context loss or a session change. Use the [queue commands](queue.md) for subsequent tasks backed by verified blueprints. Preserve user acceptance checks as separate plan rows.
 
 ## Task directory and worktrees
 
@@ -34,7 +34,7 @@ After verified integration and worker release, run `job worktree remove coder-1`
 
 ## Manifest
 
-Merge these fields into the generated version 4 manifest. Preserve job identity, paths and the orchestrator slot. This example gives the lead design duties and a separate reviewer all three review stages.
+Merge these fields into the generated version 5 manifest. Preserve job identity, paths and the orchestrator slot. This example gives the lead design duties and a separate reviewer candidate review and integration.
 
 ```json
 {
@@ -58,7 +58,7 @@ Merge these fields into the generated version 4 manifest. Preserve job identity,
       "role": "designer", "writes": true,
       "context": "Inspect base 4bd7121 and the Cache requirements in the plan.",
       "action": "Design invalidation contracts, data flow, responsibilities and checks.",
-      "done_when": "Trace update and delete through commit and eviction. Supply the five required blueprint sections across Shared and Storage with success and rollback checks."
+      "done_when": "Trace update and delete through commit and eviction. Supply the five required blueprint sections across Shared and Storage with a worked main-path check."
     }
   },
   "outcomes": {
@@ -76,7 +76,7 @@ Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate design
 
 Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required task readings. Role guides follow assigned duties automatically. A coder gets the worker guide. A lead who owns design and review gets both guides. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
-For version 4, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
+For versions 4 and 5, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
 
 Use `depends_on` on outcomes for other outcomes that must be integrated first. Give independent outcomes the same `integration_group` ID for one integration after all reviews. Otherwise the reviewer integrates one outcome at a time. Keep generated stage IDs unique and within 64 characters.
 
@@ -89,7 +89,6 @@ Replace example template names with approved entries from `job templates`. Herdr
 | Stage ID | Owner | Verified artifact |
 | --- | --- | --- |
 | `design` | Designer | Absolute blueprint path inside the project |
-| `cache.approve` | Reviewer | Approved brief identifier |
 | `cache` | Coding worker | Candidate revision |
 | `cache.review` | Reviewer | Exact same revision ID recorded for `cache` |
 | `cache.integrate` or `<group>.integrate` | Reviewer | Integrated revision with sources and checks in evidence |
@@ -147,6 +146,8 @@ Before dispatch, compare adjacent assignments.
 Merge assignments when doing so reduces total delivery effort within worker and reviewer capacity. Treat concurrency as an upper bound. Never split cohesive work merely to occupy available workers.
 
 ## Existing jobs
+
+Version 4 retains the saved `<outcome>.approve` brief stage before implementation. Reopen that stage before changing an approved brief. Complete it through the designated reviewer. New jobs go from verified design to implementation to independent review and integration.
 
 Existing `hc_job.py` commands still work. If a saved opening or reply command points to the previous skill directory, use this skill’s `scripts/team_job.py` with the same manifest path, IDs and arguments.
 

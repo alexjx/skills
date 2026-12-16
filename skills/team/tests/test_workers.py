@@ -109,7 +109,7 @@ class RosterTests(JobFixture):
             self.cli("worker", "apply", "designer")
         self.runtime.retire_worker.assert_not_called()
         self.assertEqual(self.job.terminals["designer"], "t2")
-        self.job.resolve(ident, "retry", "Checkpoint inspected", None, True, False)
+        self.job.resolve(ident, "retry", "Checkpoint inspected", None, True, False, retry_reason="runtime")
         self.runtime.launch_worker.side_effect = RuntimeError("Launch interrupted")
         with self.assertRaisesRegex(RuntimeError, "Launch interrupted"):
             self.cli("worker", "apply", "designer")

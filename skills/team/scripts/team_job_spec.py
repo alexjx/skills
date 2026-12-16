@@ -15,6 +15,7 @@ WRITING_ROLES = {"coder", "integrator"}
 BLUEPRINT_VERSION = 2
 STAFFING_VERSION = 3
 OUTCOME_VERSION = 4
+DIRECT_REVIEW_VERSION = 5
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -155,12 +156,12 @@ class Outcome:
     stages: dict[str, str]
 
 
-def expand_outcomes(raw, items, slots):
+def expand_outcomes(raw, items, slots, version):
     """Compile the declared outcomes into the same graph used by the ledger."""
     if not isinstance(raw, dict):
         raise ValueError("outcomes must be an object keyed by ID")
     if any(item.role != "designer" for item in items.values()):
-        raise ValueError("Version 4 items define designs only. Declare implementation work in outcomes")
+        raise ValueError("Outcome job items define designs only. Declare implementation work in outcomes")
     outcomes = {}
     groups = {}
     for name, value in raw.items():
@@ -181,8 +182,10 @@ def expand_outcomes(raw, items, slots):
             scope = nonempty(scope, f"{label} write_scope").strip()
         group = token(value.get("integration_group", name), "integration group")
         sections = tuple(nonempty(section, "heading") for section in read_list(value.get("sections", []), "sections"))
-        stages = {"design": design, "brief_approval": name + ".approve", "implementation": name,
-                  "review": name + ".review", "integration": group + ".integrate"}
+        stages = {"design": design}
+        if version < DIRECT_REVIEW_VERSION:
+            stages["brief_approval"] = name + ".approve"
+        stages.update(implementation=name, review=name + ".review", integration=group + ".integrate")
         outcomes[name] = Outcome(design, worker, scope, sections, stages)
         groups.setdefault(stages["integration"], []).append(name)
 
@@ -200,12 +203,14 @@ def expand_outcomes(raw, items, slots):
             if token(dep, "outcome dependency") not in outcomes:
                 raise ValueError(f"Unknown outcome dependency {dep}")
             prerequisites.append(outcomes[dep].stages["integration"])
-        add(stages["brief_approval"], dict(role="reviewer", depends_on=[outcome.design],
-            context=f"Implementation brief for {name}", action="Check the brief against the plan and design.",
-            done_when="Identify the approved brief or return actionable changes."))
+        dependencies = [outcome.design]
+        if approval := stages.get("brief_approval"):
+            add(approval, dict(role="reviewer", depends_on=[outcome.design],
+                context=f"Implementation brief for {name}", action="Check the brief against the plan and design.",
+                done_when="Identify the approved brief or return actionable changes."))
+            dependencies.append(approval)
         brief = {key: value[key] for key in ("context", "action", "done_when", "inputs", "skills") if key in value}
-        add(name, dict(brief, role="coder", depends_on=[outcome.design, stages["brief_approval"],
-                                                         *dict.fromkeys(prerequisites)]))
+        add(name, dict(brief, role="coder", depends_on=[*dependencies, *dict.fromkeys(prerequisites)]))
         add(stages["review"], dict(role="reviewer", depends_on=[name, outcome.design],
             context=f"Candidate for {name}", action="Review the exact candidate against the plan and design.",
             done_when="Report the approved candidate revision and checks or request changes."))
@@ -276,7 +281,7 @@ class JobSpec:
                             optional={"server_config", "watchdog_config", "max_parallel", "version",
                                       "designer", "reviewer", "outcomes", "templates", "withdrawn"})
         version = raw.get("version", 1)
-        if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION}:
+        if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION, DIRECT_REVIEW_VERSION}:
             raise ValueError("Unknown job manifest version")
         job_id = token(raw["job_id"], "job_id")
         project = absolute_path(raw["project"], "project")
@@ -335,22 +340,24 @@ class JobSpec:
                 if name not in definitions or not isinstance(definitions[name], dict):
                     raise ValueError(f"Unknown withdrawn outcome {name}")
                 group = token(definitions[name].get("integration_group", name), "integration group")
-                removed.update((name, name + ".approve", name + ".review", group + ".integrate"))
-            outcomes = expand_outcomes({k: v for k, v in definitions.items() if k not in withdrawn}, items, slots)
+                removed.update((name, name + ".review", group + ".integrate"))
+                if version < DIRECT_REVIEW_VERSION:
+                    removed.add(name + ".approve")
+            outcomes = expand_outcomes({k: v for k, v in definitions.items() if k not in withdrawn}, items, slots, version)
             # A shared integration can still be active. Other archived IDs retain their history.
             shared = {outcome.stages["integration"] for outcome in outcomes.values()}
             removed.difference_update(shared)
             if reused := removed.intersection(items):
                 raise ValueError(f"Reserved withdrawn stage IDs: {sorted(reused)}")
         elif "outcomes" in raw:
-            raise ValueError("Outcomes require a version 4 job")
+            raise ValueError("Outcomes require a version 4 or later job")
         for ident, item in items.items():
             if missing := set(item.depends_on) - items.keys():
                 raise ValueError(f"item {ident} has unknown dependencies: {', '.join(sorted(missing))}")
             if (version >= BLUEPRINT_VERSION and item.role == "coder"
                     and not any(items[dep].role == "designer" for dep in item.depends_on)):
                 raise ValueError(f"item {ident} must depend directly on a designer item")
-            if (version >= STAFFING_VERSION and item.role == "coder"
+            if (STAFFING_VERSION <= version < DIRECT_REVIEW_VERSION and item.role == "coder"
                     and owners.get("reviewer") not in {None, orchestrator}
                     and not any(items[dep].role == "reviewer" for dep in item.depends_on)):
                 raise ValueError(f"item {ident} must depend on brief approval by the designated reviewer")

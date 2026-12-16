@@ -295,10 +295,11 @@ def run_job_cli(*, combined=False):
 
     job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
     spec = json.loads(manifest.read_text())
-    assert spec["version"] == 4
+    assert spec["version"] == 5
     if combined:
         config = Path(spec["server_config"])
-        config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5, idle_seconds=3)))
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5, idle_seconds=3,
+                                               max_reminders=1, cooldown_seconds=3)))
         initial = job("server", "start")
         terminals.append(initial["terminal"])
         assert initial["ready"] and initial["steering"] == "standby", initial
@@ -335,7 +336,7 @@ def run_job_cli(*, combined=False):
     assert guides == (["designer.md", "reviewer.md"] if combined else [])
     job("scaffold")
     job("scaffold")
-    assert plan.read_text().count("<!-- hc:item ") == 5
+    assert plan.read_text().count("<!-- hc:item ") == 4
     def wait_server(state):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -417,6 +418,8 @@ def run_job_cli(*, combined=False):
             old = job("worker", "add", role, "--template", "test-a", "--workspace", str(folder / role))["terminal"]
             terminals.append(old)
             wait_state(old, "idle", cwd=folder / role)
+            expect_screen(old, "TEAM_STARTUP_RECEIVED")
+            wait_state(old, "idle", cwd=folder / role)
             worker = job("worker", "replace", role, "--template", "test-b")["terminal"]
             assert worker != old
         else:
@@ -426,8 +429,8 @@ def run_job_cli(*, combined=False):
         wait_state(worker, "idle", cwd=folder / role)
         job("context", role, "--fresh", "--evidence", "Synthetic worker started in an empty context")
 
-    def receive_assignment(item, role, marker):
-        assignment = job("dispatch", item, "--to", role)["message_id"]
+    def receive_assignment(item, role, marker, assignment=None):
+        assignment = assignment or job("dispatch", item, "--to", role)["message_id"]
         worker = workers[role]
         if role == "reviewer":
             marker += " " + assignment
@@ -437,7 +440,7 @@ def run_job_cli(*, combined=False):
         assert text in received, f"Incomplete delivery of {assignment}"
         assert f"Message ID: {assignment}" in text and "Action:" in text
         assert "start --assignment" not in text
-        if role != "reviewer" or item == "implement.approve":
+        if role != "reviewer" or item == "implement.review":
             guide = "worker" if role == "coder" else role
             path = JOB_SCRIPT.parents[1] / "references" / "roles" / f"{guide}.md"
             assert path.read_text().strip() in text, f"Missing inline {guide} guide"
@@ -450,14 +453,17 @@ def run_job_cli(*, combined=False):
         assert reply[-5:-1] == ["report", "--assignment", assignment, "--outcome-file"]
         return assignment, text, reply
 
-    def review(item, artifact, evidence):
+    def review(item, artifact, evidence, assignment=None):
         if combined:
             job("record-review", item, "--artifact", artifact, "--evidence", evidence)
             return
         reviewer = workers["reviewer"]
         wait_state(reviewer, "idle")
-        job("context", "reviewer", "--item", item, "--evidence", "Reviewer ready for this handoff")
-        assignment, text, reply = receive_assignment(item, "reviewer", "REVIEW_REQUEST_RECEIVED")
+        if not assignment:
+            job("context", "reviewer", "--item", item, "--evidence", "Reviewer ready for this handoff")
+        assignment, text, reply = receive_assignment(item, "reviewer", "REVIEW_REQUEST_RECEIVED", assignment)
+        if item == "implement.review":
+            assert "Candidate: abc123" in text and "unplanned edge cases" in text
         if item == "implement.integrate":
             assert f"Write scope: {folder / 'reviewer'}" in text
         Path(reply[-1]).write_text(f"{artifact} {evidence}\n")
@@ -500,8 +506,7 @@ Check that --limit 0 exits with status 2.
         assert job("status")["queue"]["state"] == "unfinished"
         assert job("queue", "remove", "extra", "--reason", "Narrowed scope")["total"] == 1
         assert job("server", "status")["terminal"] == watcher
-    assert "implement" not in job("status")["ready"]
-    review("implement.approve", "implement", "Approved the implementation brief")
+    assert "implement.approve" not in job("item", "implement")["stages"].values()
     assert job("status")["ready"] == {"implement": ["coder"]}
     assert job("queue", "list")["queue"][0]["eligible"] == ["coder"]
     implementation, text, code_reply = receive_assignment("implement", "coder", "IMPLEMENTATION_TASK_RECEIVED")
@@ -509,20 +514,28 @@ Check that --limit 0 exits with status 2.
     if combined:
         expect_screen(workers["coder"], "WORKER_RECONCILE_RECEIVED")
         reminder = (folder / "coder" / "received").read_bytes().split(b"Type: TEAM_SERVER_WORKER_RECONCILE", 1)[1]
-        assert b"Continue" in reminder
+        assert b"your assignment target and your to-do list from memory. Continue" in reminder
+        deadline = time.monotonic() + 12
+        received = folder / "coder" / "received"
+        while received.read_bytes().count(b"Type: TEAM_SERVER_WORKER_RECONCILE") < 2:
+            assert time.monotonic() < deadline, "No direct reminder after max_reminders"
+            time.sleep(0.1)
+        assert not lead_received.exists() or b"TEAM_SERVER_WORKER_RECOVERY" not in lead_received.read_bytes()
         wait_state(workers["coder"], "idle")
     Path(code_reply[-1]).write_text("READY\nContext: Review cache invalidation on rollback.\nCandidate: abc123\nChecks: unit tests passed\n")
     assert json.loads(command(code_reply, caller=workers["coder"]))["message_id"] == f"{implementation}.report"
     assert job("status", "--next")["reconcile"][implementation]["report"] == "sent"
     assert job("queue", "list")["queue"][0]["state"] == "reported"
-    job("resolve", implementation, "verified", "--artifact", "abc123", "--evidence", "Verified candidate")
-    review("implement.review", "abc123", "Approved exact candidate abc123")
+    routed = job("review", implementation)
+    assert routed["reviewer"] == spec["reviewer"] and routed["candidate"] == "abc123"
+    assert ("local" if combined else "message_id") in routed, routed
+    review("implement.review", "abc123", "Approved exact candidate abc123", routed.get("message_id"))
     review("implement.integrate", "def456", "Integrated abc123 at def456 and verified the result")
-    expected = {"implement.approve", "implement", "implement.review", "implement.integrate"}
+    expected = {"implement", "implement.review", "implement.integrate"}
     if not combined:
         expected.add("design")
     assert set(job("sync-checklist")["updated"]) == expected
-    assert plan.read_text().count("- [x]") == 5
+    assert plan.read_text().count("- [x]") == 4
     assert job("queue", "check")["state"] == "finished"
     for role in workers:
         wait_state(workers[role], "idle")
@@ -534,6 +547,13 @@ Check that --limit 0 exits with status 2.
     job("complete", "--evidence", "Verified synthetic implementation and integration at def456")
     assert wait_server("complete")["terminal"] == watcher
     assert hc("get", watcher)["state"] == "live"
+    summary = job("efficiency")
+    assert summary["accepted_outcomes"] == 1 and summary["wall_clock_ms"] > 0, summary
+    assert summary["tokens"]["total"] is None, summary
+    expect_screen(watcher, "1 hidden")
+    hc("keys", watcher, "e")
+    expect_screen(watcher, "Integrated 1")
+    hc("keys", watcher, "q")
     expect_screen(watcher, "1 hidden")
     hc("keys", watcher, "f")
     expect_screen(watcher, "hide finished")
@@ -550,7 +570,7 @@ Check that --limit 0 exits with status 2.
     print(json.dumps({"result": "passed", "designer": spec["designer"], "reviewer": spec["reviewer"],
                       "checks": ["design staffing", "verified blueprint delivered at dispatch",
                                  "inline role guides and direct assignment delivery", "generated reply", "item verification",
-                                 "brief approval", "candidate review", "integration", "idempotent checklist scaffold",
+                                 "direct implementation", "candidate review", "integration", "idempotent checklist scaffold",
                                  "worker release", "job completion", "orchestrator label release",
                                  "Team Server pause and resume", "TUI inspection", "persistent dashboard"]}))
 

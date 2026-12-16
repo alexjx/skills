@@ -149,6 +149,7 @@ class RuntimeTests(unittest.TestCase):
             for role, argv in launches.items():
                 self.runtime.launch_worker("t1", role, self.project, argv, role)
                 command = call.call_args.args[0]
+                self.assertIn("--no-notify", command[:command.index("--")])
                 self.assertEqual(command[command.index("--") + 1:], argv)
 
     def test_template_catalog_hides_command_and_checks_launch_confirmation(self):
@@ -167,7 +168,10 @@ class RuntimeTests(unittest.TestCase):
                 self.runtime.launch_worker(*args, template="fixture")
             call.return_value = {"address": "t2", "template": "fixture"}
             self.assertEqual(self.runtime.launch_worker(*args, template="fixture"), "t2")
-            self.assertEqual(call.call_args.args[0][-2:], ["--", "fixture"])
+            command = call.call_args.args[0]
+            self.assertEqual(command[-3:-1], ["--", "fixture"])
+            self.assertIn("Never use hc send", command[-1])
+            self.assertIn("job report", command[-1])
 
     def test_interrupt_validates_worker_and_reports_unconfirmed_stop(self):
         target = terminal("t2", self.project, status={"state": "working"})

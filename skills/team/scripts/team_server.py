@@ -636,7 +636,11 @@ def queue_hint(job_file, snapshot):
     actions = [stage] if stage else []
     for record in job.active():
         if record.get("report"):
-            actions.insert(0, f"Reconcile report for {record['item']}.")
+            if job.needs_diagnosis(record["item"]):
+                actions.insert(0, f"Reconcile report for {record['item']}. Diagnose repeated handoffs before "
+                               "another retry without a new decision, dependency or review finding.")
+            else:
+                actions.insert(0, f"Reconcile report for {record['item']}.")
             break
         if record["delivery"] in {"rejected", "uncertain"}:
             actions.insert(0, f"Inspect {record['delivery']} assignment delivery for {record['item']} before retrying.")

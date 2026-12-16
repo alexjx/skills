@@ -31,11 +31,14 @@ def assignment_state(record):
             return "reported", f"Reconcile report delivery: {delivery}"
         return "working", f"Reconcile assignment delivery: {delivery}"
     if report:
-        status = report_status(parse_message(report["text"]).body)
+        message = parse_message(report["text"])
+        status = report_status(message.body)
         if status == "DESIGN QUESTION":
-            return "reported", "Route question to the designated designer"
+            return "reported", "Resume legacy assignment with authority to choose in-scope defaults"
         if status == "BLOCKED":
             return "reported", "Investigate missing prerequisites and alternatives"
+        if message.sender.role == "coder" and message.body.startswith("READY\n"):
+            return "reported", "Route completed candidate to independent review"
         return "reported", "Awaiting verification"
     if record.get("started"):
         return "working", "In progress"
@@ -45,8 +48,7 @@ def assignment_state(record):
 def waiting_for(job, name, outcome):
     if "blueprint" not in saved_assignment(job, outcome.design):
         return f"Awaiting verified blueprint {outcome.design}"
-    approval = outcome.stages["brief_approval"]
-    if approval not in job.verified:
+    if (approval := outcome.stages.get("brief_approval")) and approval not in job.verified:
         return f"Awaiting brief approval {approval}"
     item = job.spec.items[name]
     if missing := [dep for dep in item.depends_on if dep not in job.verified]:
@@ -153,7 +155,7 @@ def queue(job, snapshot):
                     break
             else:
                 state, reason = "integrated", "Integrated"
-        elif blocked := next((i for i in (name, outcome.design, stages["brief_approval"]) if i in job.blocked), None):
+        elif blocked := next((i for i in (name, outcome.design, stages.get("brief_approval")) if i in job.blocked), None):
             state, reason = "blocked", f"{blocked}: {job.blocked[blocked]}"
         elif reason := waiting_for(job, name, outcome):
             state = "waiting"
@@ -232,7 +234,7 @@ def check_change(job, name, action):
     if blocked := sorted(affected & job.blocked.keys()):
         raise ValueError("Reopen blocked stages first: " + ", ".join(blocked))
     if action == "remove":
-        affected.discard(stages["brief_approval"])
+        affected.discard(stages.get("brief_approval"))
     if resolved := sorted(affected & job.verified.keys()):
         raise ValueError("Reopen verified stages first: " + ", ".join(resolved))
 

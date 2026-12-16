@@ -244,7 +244,12 @@ class Runtime:
             self._check_scope(parent_cwd, self.client.live_directory(record, ident))
             return ident
 
-        result = self.client.call(["run", "--bg", "--json", "--parent", sender, "--cwd", str(directory),
+        # Herdr appends the task to the template's generic parent-reporting instructions.
+        if template:
+            argv = [*argv, "Team session. Ignore template instructions to report to the parent. Never use hc send. "
+                    "Wait for the assignment without sending a message. Use only its job report command at handoff."]
+        # Suppress Herdr's automatic child notes.
+        result = self.client.call(["run", "--bg", "--json", "--parent", sender, "--no-notify", "--cwd", str(directory),
                                    "--name", name, "--label", self.cfg.label, "--label", role_label,
                                    "--label", f"{LAUNCH_LABEL}={launch_id}", "--", *argv], caller=sender)
         if template and (not isinstance(result, dict) or result.get("template") != template):

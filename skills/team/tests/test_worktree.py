@@ -43,8 +43,6 @@ class WorktreeTests(JobFixture):
         job = self.load()
         job.scaffold()
         self.verify(job, "design", "designer", str(self.blueprint))
-        for name in ("implement", "other"):
-            job.record_local(name + ".approve", name, "Approved", "reviewer")
         job.bind("main-coder", "t4")
         job.mark_context("main-coder", None, "Fresh")
         job.dispatch("other", "main-coder")
@@ -86,8 +84,6 @@ class WorktreeTests(JobFixture):
             else:
                 job.record_local(stage, artifact, "Reviewed", "reviewer")
 
-        review("implement.approve", "implement")
-        review("other.approve", "other")
         source, worker = self.runtime.verify_route.return_value
         self.runtime.verify_route.return_value = (source, {**worker, "foreground": {"cwd": str(self.tree)}})
         job.bind("coder", "t3")
@@ -134,7 +130,6 @@ class WorktreeTests(JobFixture):
         self.assertTrue(self.cli("create", "coder", "--branch", "feature")["created"])
         job = self.load()
         self.verify(job, "design", "designer", str(self.blueprint))
-        job.record_local("implement.approve", "implement", "Brief ready", "reviewer")
         source, worker = self.runtime.verify_route.return_value
         self.runtime.verify_route.return_value = (source, {**worker, "foreground": {"cwd": str(self.tree)}})
         job.bind("coder", "t3")

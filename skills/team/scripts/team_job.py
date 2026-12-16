@@ -15,11 +15,12 @@ import sys
 import time
 import uuid
 
+import team_efficiency
 import team_queue
 import team_worktree
-from team_job_spec import BLUEPRINT_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
+from team_job_spec import BLUEPRINT_VERSION, DIRECT_REVIEW_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
 from team_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
-                         render_report, report_status, scoped_blueprint, validate_blueprint)
+                         render_report, report_status, scoped_blueprint, validate_blueprint, validate_coder_reply)
 from team_runtime import Runtime, discover_core
 from team_server import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID,
                        atomic_json, atomic_text, checklist_entries, clear_block, instance_lock, read_decision,
@@ -28,6 +29,8 @@ from team_server import (Config, DeliveryNotAttempted, QUIET_STATES, TERMINAL_ID
 
 ASSIGNMENT_KINDS = {"planner": "PLAN_TASK", "designer": "DESIGN_TASK", "coder": "IMPLEMENTATION_TASK",
                     "reviewer": "REVIEW_REQUEST", "integrator": "INTEGRATION_TASK"}
+RETRY_REASONS = ("decision", "dependency", "review", "boundary", "authority", "context", "runtime", "checkpoint", "other")
+NEW_INPUT = {"decision", "dependency", "review"}
 CHECKLIST_LINK = re.compile(r"<!--\s*hc:item\s+(\S+)\s*-->\s*$")
 
 
@@ -50,8 +53,16 @@ def task_readings(paths):
     return [path for path in paths if path.resolve() not in roles]
 
 
-def guides_revision(guides):
-    return hashlib.sha256(json.dumps(guides).encode()).hexdigest()
+def content_revision(value):
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+def reported_candidate(report):
+    body = parse_message(report["text"]).body
+    if not body.startswith("READY\n"):
+        raise ValueError("Only READY can advance to independent review")
+    validate_coder_reply(body)
+    return next(line.partition(":")[2].strip() for line in body.splitlines() if line.startswith("Candidate:"))
 
 
 def init(args, job_file):
@@ -94,15 +105,15 @@ def init(args, job_file):
     if not args.watchdog_config:
         atomic_json(config_path, raw_config)
     atomic_json(job_file, {
-        "version": OUTCOME_VERSION,
+        "version": DIRECT_REVIEW_VERSION,
         "job_id": ident, "project": str(project), "plan": str(plan), "server_config": str(config_path),
         "orchestrator": orchestrator, "slots": {orchestrator: {"role": "orchestrator", "workspace": str(workspace)}},
         "items": {}, "outcomes": {},
     })
     atomic_json(state_path(job_file), {
-        "version": OUTCOME_VERSION,
+        "version": DIRECT_REVIEW_VERSION,
         "job_id": ident, "terminals": {orchestrator: args.terminal}, "contexts": {},
-        "assignments": {}, "verified": {}, "blocked": {},
+        "assignments": {}, "verified": {}, "blocked": {}, "created_at": time.time_ns() // 1_000_000,
     })
     return {"job_file": str(job_file), "server_config": str(config_path), "task_dir": str(task_dir)}
 
@@ -160,18 +171,30 @@ class Job:
             paths.extend(guide_paths("reviewer"))
         return load_guides("orchestrator", paths)
 
-    def start(self, assignment_id=None):
+    def start(self, assignment_id=None, *, retained=False):
         if assignment_id is None:
             terminal = self.spec.config.orchestrator
             require_terminal(terminal)
             self.runtime.verify_route(terminal, terminal)
             guides = self.orchestrator_guides()
-            self.state["orchestrator_guides"] = guides_revision(guides)
+            revision = content_revision(guides)
+            if retained and self.state.get("orchestrator_guides") == revision:
+                return {"guides": []}
+            self.state["orchestrator_guides"] = revision
             self.save()
             return {"guides": guides[1:]}
 
         self.ack(assignment_id)
         record = self.assignments[assignment_id]
+        # Explicit recovery replays all readings, even in a retained session.
+        if "guide_chars" in record:
+            chars = sum(len(g["text"]) for g in record["guides"])
+            record["guide_chars"] += chars
+            record["repeated_guide_chars"] += chars
+            cache = self.state.get("reading_cache", {}).get(record["worker"])
+            if cache:
+                cache["versions"] = {g["path"]: content_revision(g) for g in record["guides"]}
+            self.save()
         return {"guides": record["guides"], "assignment": record["brief"]}
 
     def ack(self, assignment_id):
@@ -199,7 +222,7 @@ class Job:
 
     def require_orchestrator_guides(self):
         require_terminal(self.spec.config.orchestrator)
-        if self.state.get("orchestrator_guides") != guides_revision(self.orchestrator_guides()):
+        if self.state.get("orchestrator_guides") != content_revision(self.orchestrator_guides()):
             raise ValueError("Run job start in the orchestrator terminal to load the current guides")
 
     def require_dispatch(self):
@@ -324,6 +347,7 @@ class Job:
         self.runtime.release_worker(self.spec.config.orchestrator, terminal)
         del self.terminals[name]
         self.contexts.pop(name, None)
+        self.state.get("reading_cache", {}).pop(name, None)
         if self.state.get("draining", {}).get(name, {}).get("action") == "drain":
             del self.state["draining"][name]
         self.save()
@@ -426,7 +450,7 @@ class Job:
 
     def outcome_for(self, item_id):
         for name, outcome in self.spec.outcomes.items():
-            if item_id in (name, outcome.stages["brief_approval"], outcome.stages["review"]):
+            if item_id in (name, outcome.stages.get("brief_approval"), outcome.stages["review"]):
                 return name, outcome
         return None, None
 
@@ -442,6 +466,16 @@ class Job:
                 "inputs": list(map(str, item.inputs)), "skills": list(map(str, item.skills)),
                 "sections": self.spec.outcomes[name].sections}
 
+    def approval_snapshot(self, item_id):
+        name, outcome = self.outcome_for(item_id)
+        if outcome and item_id == outcome.stages.get("brief_approval", name):
+            return {"approved_brief": content_revision([self.brief(name), self.spec.items[name].depends_on])}
+        return {}
+
+    def approval_changed(self, record):
+        return ("approved_brief" in record
+                and self.approval_snapshot(record["item"]).get("approved_brief") != record["approved_brief"])
+
     def design_briefs(self, item_id):
         return {name: self.brief(name) for name, outcome in self.spec.outcomes.items()
                 if outcome.design == item_id}
@@ -451,6 +485,14 @@ class Job:
         sections = outcome.sections if outcome else ()
         return [scoped_blueprint(self.assignments[self.verified[dep]["assignment"]]["blueprint"], sections)
                 for dep in self.spec.designer_dependencies(self.spec.items[item_id])]
+
+    def previous_resolution(self, item_id):
+        return next((r["resolution"] for r in reversed(self.assignments.values())
+                     if r["item"] == item_id and "resolution" in r), {})
+
+    def needs_diagnosis(self, item_id):
+        previous = self.previous_resolution(item_id)
+        return previous.get("decision") == "retry" and previous.get("retry_reason") not in NEW_INPUT
 
     def dispatch(self, item_id, worker):
         self.require_dispatch()
@@ -471,18 +513,34 @@ class Job:
         if item.role == "designer" and (briefs := self.design_briefs(item_id)):
             shared += "\nOutcome briefs: " + json.dumps(briefs, ensure_ascii=False)
         updates = ""
+        if item.role == "designer":
+            updates += ("\nDeliver a self-contained blueprint for each worker. Trace the main path against the baseline. "
+                        "Resolve material choices, identify existing contracts and assign each missing prerequisite. "
+                        "Show the runnable check and expected result.")
         if outcome and item.role == "reviewer":
             # Approval and review share the brief but have different stage targets.
             shared = "Implementation brief: " + json.dumps(self.brief(name), ensure_ascii=False)
             updates = "\n" + item.context
         if outcome and item_id == outcome.stages["review"]:
             candidate = team_queue.saved_assignment(self, name)
+            updates += ("\nGate approval on the planned main path and explicit user checks. Return all required "
+                        "fixes together. Flag unplanned edge cases separately for the user without delaying approval.")
+            if workspace := candidate.get("workspace"):
+                updates += f"\nCandidate workspace: {workspace}"
             if report := candidate.get("report"):
                 updates += "\nWorker handoff for independent verification:\n" + parse_message(report["text"]).body
         if item.inputs:
             shared += "\nInputs:\n" + "\n".join(map(str, item.inputs))
         if previous:
-            updates += "\nPrevious decision: " + previous["resolution"]["evidence"]
+            resolution = previous["resolution"]
+            updates += "\nPrevious decision: " + resolution["evidence"]
+            if item.role == "coder" and resolution["decision"] == "retry":
+                updates += "\nChoose the steps and continue through all acceptance checks. Keep checkpoints local."
+            if feedback_id := previous.get("review_feedback"):
+                feedback = self.assignments[feedback_id]
+                updates += f"\nRequired fixes for {resolution['artifact']} from independent review:\n"
+                updates += parse_message(feedback["report"]["text"]).body
+                updates += "\nKeep any items for user discussion outside this correction."
             if reason := self.state.get("reopened", {}).get(item_id):
                 updates += "\nReopened: " + reason
         action = item.action
@@ -500,10 +558,21 @@ class Job:
                 or parse_message(prior["text"]).recipient != self.endpoint(worker)):
             prior_id, prior = None, {}
         shared_hash = hashlib.sha256(shared.encode()).hexdigest()
-        fresh = [guide for guide in guides if guide not in prior.get("guides", ())]
+        # Cache by path and content within this acknowledged session only.
+        cache = self.state.setdefault("reading_cache", {})
+        history = cache.get(worker, {}) if prior_id else {}
+        retained = history.get("versions", {})
+        seen = set(history.get("seen", ()))
+        versions = {g["path"]: content_revision(g) for g in guides}
+        fresh = [g for g in guides if retained.get(g["path"]) != versions[g["path"]]]
+        repeated = sum(len(g["text"]) for g in fresh if versions[g["path"]] in seen)
         delta = shared if prior.get("shared_hash") != shared_hash else "Same brief."
         if prior_id:
             removed = [g["path"] for g in prior["guides"] if not any(n["path"] == g["path"] for n in guides)]
+            resumed = [path for path, version in versions.items() if retained.get(path) == version
+                       and not any(g["path"] == path for g in prior["guides"])]
+            if resumed:
+                delta += "\nReuse retained readings: " + ", ".join(resumed)
             if removed:
                 delta += "\nReadings no longer assigned: " + ", ".join(removed)
         args = dict(job_id=self.spec.job_id, item_id=item_id, message_id=message_id,
@@ -517,9 +586,14 @@ class Job:
         message = render_assignment(kind, context=delta + updates, snapshots=fresh, continuation=prior_id, **args)
         record = {"text": message, "brief": brief, "direct": True, "ack_required": True, "shared_hash": shared_hash,
                   "dispatched_at": time.time_ns() // 1_000_000,
+                  "guide_chars": sum(len(g["text"]) for g in fresh), "repeated_guide_chars": repeated,
                   "guides": guides, "started": False, "item": item_id, "worker": worker,
                   "workspace": str(slot.workspace), "writes": item.writes,
                   "item_fingerprint": fingerprint(item), "slot_fingerprint": fingerprint(slot)}
+        record.update(self.approval_snapshot(item_id))
+        if self.spec.version >= DIRECT_REVIEW_VERSION and item_id in self.spec.outcomes:
+            self.state.setdefault("assigned_briefs", {})[item_id] = record["approved_brief"]
+        cache[worker] = {"versions": retained | versions, "seen": sorted(seen.union(versions.values()))}
         self.assignments[message_id] = record
         self.contexts[worker].update(item=item_id, last_assignment=message_id)
         return self.deliver(record, quiet=True)
@@ -602,6 +676,28 @@ class Job:
             self.require_quiet(record["worker"])
         return self.deliver(record, quiet=assignment)
 
+    def review_ready(self, ident):
+        """Route a completed candidate without asking the lead to review it twice."""
+        self.require_dispatch()
+        record = self.assignments[ident]
+        item = record["item"]
+        outcome = self.spec.outcomes.get(item)
+        if not outcome or "report" not in record:
+            raise ValueError("Expected a reported implementation outcome")
+        candidate = reported_candidate(record["report"])
+        stage = outcome.stages["review"]
+        reviewer = self.spec.reviewer
+        self.resolve(ident, "verified", "Candidate submitted for independent review", candidate, False, False)
+        result = {"review": stage, "reviewer": reviewer, "candidate": candidate}
+        if reviewer == self.spec.orchestrator:
+            return {**result, "local": stage}
+        if reason := self.eligibility(stage, reviewer):
+            return {**result, "pending": reason}
+        observation = self.runtime.members().get(self.terminals[reviewer])
+        if observation and observation.status not in QUIET_STATES:
+            return {**result, "pending": "reviewer is not idle"}
+        return {**result, **self.dispatch(stage, reviewer)}
+
     def verified_artifact(self, item_id, artifact):
         artifact = nonempty(artifact, "verified artifact or exact revision")
         name, outcome = self.outcome_for(item_id)
@@ -613,7 +709,8 @@ class Job:
                 raise ValueError(f"Review of {name} must identify the exact candidate revision {candidate}")
         return artifact
 
-    def resolve(self, ident, decision, evidence, artifact, recovered, progress, *, prerequisites=None):
+    def resolve(self, ident, decision, evidence, artifact, recovered, progress, *, prerequisites=None,
+                retry_reason=None, diagnosis=None):
         self.require_orchestrator_guides()
         record = self.assignments[ident]
         if "resolution" in record:
@@ -625,24 +722,42 @@ class Job:
         blueprint = None
         status = report_status(parse_message(report["text"]).body) if report else None
         if decision == "blocked" and status == "DESIGN QUESTION":
-            raise ValueError("Investigate with the designer and resolve as retry. "
-                             "Use stage-block only for a confirmed external prerequisite.")
+            raise ValueError("Resolve the legacy question as retry and restore authority through acceptance")
         if decision == "verified":
             if status:
-                raise ValueError("Resolve the question and retry before verifying a candidate")
+                raise ValueError("Resolve the question or missing prerequisite before verifying a candidate")
             if reason := self.suspended(item_id):
                 raise ValueError(reason)
             if record.get("started") is False:
                 raise ValueError(f"The worker must open assignment {ident} before it can be verified")
             self.lint()
             artifact = self.verified_artifact(item_id, artifact)
+            if self.spec.version >= DIRECT_REVIEW_VERSION and item_id in self.spec.outcomes:
+                if not report or reported_candidate(report) != artifact:
+                    raise ValueError("Use the exact READY candidate for independent review")
             if self.spec.version >= BLUEPRINT_VERSION and self.spec.items[item_id].role == "designer":
                 blueprint = self.read_blueprint(item_id, artifact)
                 artifact = blueprint["path"]
         resolution = {"decision": decision, "evidence": nonempty(evidence, "resolution evidence"),
                       "artifact": artifact, "progress": progress or decision == "verified"}
+        if decision == "retry":
+            if retry_reason not in RETRY_REASONS:
+                raise ValueError("Specify --reason for retry: " + ", ".join(RETRY_REASONS))
+            resolution["retry_reason"] = retry_reason
+            if retry_reason not in NEW_INPUT and self.needs_diagnosis(item_id):
+                if not diagnosis or not diagnosis.strip():
+                    raise ValueError(f"Repeated handoffs for {item_id}. Supply --diagnosis with the cause and correction "
+                                     "before redispatch. Check scope, conflicting guidance, authority, context and runtime.")
+            if diagnosis is not None:
+                resolution["diagnosis"] = nonempty(diagnosis, "retry diagnosis")
+        elif retry_reason is not None or diagnosis is not None:
+            raise ValueError("--reason and --diagnosis apply only to retry")
         if decision == "blocked":
             resolution["prerequisites"] = nonempty(prerequisites, "prerequisite investigation (--prerequisites)")
+        if retry_reason == "review" and report:
+            name, outcome = self.outcome_for(item_id)
+            if outcome and item_id == outcome.stages["review"] and name in self.verified:
+                team_queue.saved_assignment(self, name)["review_feedback"] = ident
         record["resolved_at"] = time.time_ns() // 1_000_000
         record["resolution"] = resolution
         if blueprint is not None:
@@ -708,7 +823,7 @@ class Job:
             artifact = record["blueprint"]["path"]
         resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
                       "artifact": artifact, "progress": True}
-        self.assignments[ident] = {**record, "resolution": resolution, "resolved_at": time.time_ns() // 1_000_000}
+        self.assignments[ident] = {**record, **self.approval_snapshot(item_id), "resolution": resolution, "resolved_at": time.time_ns() // 1_000_000}
         self.verified[item_id] = {**resolution, "assignment": ident}
         self.save()
         return self.resolution_result(item_id, resolution)
@@ -767,21 +882,29 @@ class Job:
             pending[ident] = {"worker": worker, "status": outcome}
         return {**revision, "pending": pending, "next": f"Reconcile checkpoints as retry, then reopen {design}"}
 
-    def reopen(self, item_id, evidence):
+    def reopen(self, item_id, evidence, *, review_finding=False):
+        self.require_orchestrator_guides()
         self.spec.items[item_id]
+        if review_finding and (item_id not in self.spec.outcomes or item_id not in self.verified
+                               or self.spec.reviewer != self.spec.orchestrator):
+            raise ValueError("--review-finding requires a verified candidate and local reviewer")
         evidence = nonempty(evidence, "reopening evidence")
         affected = self.affected(item_id)
         if item_id in self.state.get("revisions", {}) or item_id in self.blocked:
-            self.require_orchestrator_guides()
             self.require_open_job()
         if any(record["item"] in affected for record in self.active()):
             raise ValueError("Resolve active assignments for affected items first")
         for ident in affected:
             self.verified.pop(ident, None)
+            self.state.get("assigned_briefs", {}).pop(ident, None)
         if revision := self.state.get("revisions", {}).pop(item_id, None):
             self.state.setdefault("revision_history", []).append({"design": item_id, **revision, "evidence": evidence})
         self.blocked.pop(item_id, None)
         self.state.get("block_checks", {}).pop(item_id, None)
+        counts = self.state.setdefault("reopen_counts", {})
+        counts[item_id] = counts.get(item_id, 0) + 1
+        if review_finding:
+            self.state["review_reopens"] = self.state.get("review_reopens", 0) + 1
         self.state.setdefault("reopened", {})[item_id] = evidence
         self.save()
         return {"reopened": sorted(affected), "evidence": evidence}
@@ -793,12 +916,16 @@ class Job:
             raise ValueError("A terminal is bound to more than one slot")
         for worker in self.terminals:
             self.spec.slots[worker]
+        for ident, saved in self.state.get("assigned_briefs", {}).items():
+            if ident in self.spec.outcomes and self.approval_snapshot(ident)["approved_brief"] != saved:
+                raise ValueError(f"Reopen {ident} with evidence before changing the assigned brief")
         for record in self.active():
             message = parse_message(record["text"])
             item = self.spec.items[record["item"]]
             expected_worker = self.spec.owner(record["item"])
             if ((expected_worker and expected_worker != record["worker"])
                     or record["item_fingerprint"] != fingerprint(item)
+                    or self.approval_changed(record)
                     or record["slot_fingerprint"] != fingerprint(self.spec.slots[record["worker"]])
                     or message.recipient != self.endpoint(record["worker"])
                     or message.sender != self.endpoint(self.spec.orchestrator)):
@@ -806,7 +933,10 @@ class Job:
         for ident, verified in self.verified.items():
             if ident in self.spec.withdrawn_items:
                 continue
-            if self.assignments[verified["assignment"]]["item_fingerprint"] != fingerprint(self.spec.items[ident]):
+            record = self.assignments[verified["assignment"]]
+            if self.approval_changed(record):
+                raise ValueError(f"Reopen verified item {ident} before changing the approved brief")
+            if record["item_fingerprint"] != fingerprint(self.spec.items[ident]):
                 raise ValueError(f"Reopen verified item {ident} before changing its definition")
         for outcome in self.spec.outcomes.values():
             review = outcome.stages["review"]
@@ -1083,6 +1213,9 @@ class Job:
             team_worktree.require_clean(self)
         review = self.block_review(prerequisites, alternatives) if outcome == "blocked" else None
         write_decision(self.spec.config, outcome, evidence, review=review)
+        if outcome == "complete" and not previous:
+            self.state["completed_at"] = time.time_ns() // 1_000_000
+            self.save()
         self.set_queue_running(False)
         return {"decision": outcome}
 
@@ -1162,7 +1295,9 @@ def parser():
     ack = commands.add_parser("ack", help="Acknowledge the delivered assignment without reloading context")
     ack.add_argument("--assignment", required=True)
     start = commands.add_parser("start", help="Load orchestrator guides or recover a saved assignment")
-    start.add_argument("--assignment", help="Recover the full worker brief and readings if context was lost")
+    opening = start.add_mutually_exclusive_group()
+    opening.add_argument("--retained", action="store_true", help="Skip unchanged guides in a retained leader session")
+    opening.add_argument("--assignment", help="Recover the full worker brief and readings if context was lost")
     report = commands.add_parser("report", help="Record and send an assignment outcome")
     report.add_argument("--assignment", required=True)
     report.add_argument("--outcome-file", required=True, type=Path)
@@ -1173,11 +1308,20 @@ def parser():
     delivery.add_argument("message_id")
     delivery.add_argument("disposition", choices=["observed", "retry"])
     delivery.add_argument("--evidence", required=True)
+    review = commands.add_parser("review", help="Route a READY assignment to its designated reviewer")
+    review.add_argument("assignment")
     resolve = commands.add_parser("resolve", help="Record a verified resolution or checkpoint")
     resolve.add_argument("assignment")
     resolve.add_argument("decision", choices=["verified", "retry", "blocked"])
     resolve.add_argument("--evidence", required=True)
     resolve.add_argument("--artifact")
+    resolve.add_argument("--reason", choices=RETRY_REASONS, help="Required for retry")
+    resolve.add_argument("--diagnosis", help="Cause and correction for repeated handoffs")
+    commands.add_parser("efficiency", help="Show job efficiency and measurement coverage")
+    usage = commands.add_parser("usage", help="Record cumulative job tokens for a slot")
+    usage.add_argument("worker")
+    usage.add_argument("--tokens", type=int, required=True)
+    usage.add_argument("--source", required=True)
     resolve.add_argument("--prerequisites", help="Required for blocked. Explain why the team cannot supply the input")
     resolve.add_argument("--recovered", action="store_true", help="Use a verified checkpoint instead of a delivered report")
     resolve.add_argument("--progress", action="store_true", help="Record verified progress on an unresolved item")
@@ -1188,6 +1332,7 @@ def parser():
         local.add_argument("--evidence", required=True)
     reopen = commands.add_parser("reopen", help="Reopen an item and invalidate dependent evidence")
     reopen.add_argument("item")
+    reopen.add_argument("--review-finding", action="store_true")
     reopen.add_argument("--evidence", required=True)
     stage = commands.add_parser("stage-block", help="Record an external input needed by one unassigned stage")
     stage.add_argument("item")
@@ -1258,7 +1403,11 @@ def execute(job, args):
         case "ack":
             return job.ack(args.assignment)
         case "start":
-            return job.start(args.assignment)
+            return job.start(args.assignment, retained=args.retained)
+        case "efficiency":
+            return team_efficiency.efficiency(job)
+        case "usage":
+            return team_efficiency.record_usage(job, args.worker, args.tokens, args.source)
         case "report":
             return job.report(args.assignment, args.outcome_file.read_text())
         case "message":
@@ -1271,15 +1420,17 @@ def execute(job, args):
             return {"text": record["text"]}
         case "delivery":
             return job.recover_delivery(args.message_id, args.disposition, args.evidence)
+        case "review":
+            return job.review_ready(args.assignment)
         case "resolve":
             return job.resolve(args.assignment, args.decision, args.evidence, args.artifact, args.recovered, args.progress,
-                               prerequisites=args.prerequisites)
+                               prerequisites=args.prerequisites, retry_reason=args.reason, diagnosis=args.diagnosis)
         case "record-review":
             return job.record_local(args.item, args.artifact, args.evidence, "reviewer")
         case "record-blueprint":
             return job.record_blueprint(args.item, args.artifact, args.evidence)
         case "reopen":
-            return job.reopen(args.item, args.evidence)
+            return job.reopen(args.item, args.evidence, review_finding=args.review_finding)
         case "stage-block":
             return job.block_stage(args.item, args.evidence, args.prerequisites)
         case "block":

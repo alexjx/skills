@@ -10,6 +10,8 @@ from team_server import DeliveryNotAttempted, Engine, Steering, queue_hint, work
 
 
 class SteeringTests(JobFixture):
+    version = 4
+
     def setUp(self):
         super().setUp()
         self.manifest["outcomes"]["implement"].pop("worker")
@@ -22,6 +24,53 @@ class SteeringTests(JobFixture):
     def command(self, *argv):
         args = parser().parse_args(["--job-file", str(self.path), *argv])
         return execute(self.job, args)
+
+    def test_repeat_handoffs_need_diagnosis_and_keep_full_acceptance(self):
+        self.command("queue", "start")
+
+        def handoff():
+            ident = self.job.dispatch("implement", "coder")["message_id"]
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+                self.job.ack(ident)
+                self.job.report(ident, "READY\nContext: Check rollback.\nCandidate: abc\nChecks: cache hit passed")
+            return ident
+
+        first = handoff()
+        with self.assertRaisesRegex(ValueError, "--reason"):
+            self.command("resolve", first, "retry", "--evidence", "Missing tests")
+        self.command("resolve", first, "retry", "--reason", "checkpoint", "--evidence", "Missing rollback test")
+        second = handoff()
+        text = self.job.assignments[second]["text"]
+        self.assertIn("Missing rollback test", text)
+        self.assertIn("Done when: Tests pass", text)
+        self.assertIn("continue through all acceptance checks", text)
+        hint = queue_hint(self.path, self.runtime.members()).hint
+        self.assertIn("Diagnose repeated handoffs", hint)
+        args = ("resolve", second, "retry", "--reason", "boundary", "--progress", "--evidence", "Finish all checks")
+        with self.assertRaisesRegex(ValueError, "--diagnosis"):
+            self.command(*args)
+        self.assertNotIn("resolution", self.load().assignments[second])
+        correction = "Removed the conflicting stop after every commit"
+        self.command(*args, "--diagnosis", correction)
+        self.assertEqual(self.load().assignments[second]["resolution"]["diagnosis"], correction)
+        third = handoff()
+        self.command("resolve", third, "retry", "--reason", "decision", "--evidence", "Designer chose TTL=60")
+        fourth = handoff()
+        self.assertNotIn("Diagnose repeated", queue_hint(self.path, self.runtime.members()).hint)
+        self.command("resolve", fourth, "retry", "--reason", "checkpoint", "--evidence", "Exercise expiry")
+        self.assertEqual(self.command("efficiency")["retry_reasons"], {"checkpoint": 2, "boundary": 1, "decision": 1})
+
+    def test_retry_cannot_silently_shrink_approved_acceptance(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        self.command("resolve", ident, "retry", "--reason", "runtime", "--recovered", "--evidence", "Recovered HEAD")
+        self.manifest["outcomes"]["implement"]["done_when"] = "First test only"
+        with self.assertRaisesRegex(ValueError, "Reopen verified item implement.approve"):
+            self.load().dispatch("implement", "coder")
+        job = self.load()
+        job.reopen("implement.approve", "Acceptance changed")
+        self.assertNotIn("implement.approve", job.verified)
+        job.lint()
 
     def test_next_actions_preserve_pending_work_without_replaying_the_backlog(self):
         self.assertNotIn("eligible", self.command("status", "--next"))
@@ -177,7 +226,7 @@ class SteeringTests(JobFixture):
             self.job.resolve(ident, "verified", "Stale work", "abc", True, False)
         with self.assertRaisesRegex(ValueError, "active assignments"):
             self.job.reopen("design", "New contract")
-        self.job.resolve(ident, "retry", "Saved checkpoint", None, True, False)
+        self.job.resolve(ident, "retry", "Saved checkpoint", None, True, False, retry_reason="runtime")
         self.job.reopen("design", "Rebuild")
         self.assertFalse(self.job.suspended("implement"))
         self.assertNotIn("implement.approve", self.job.verified)
@@ -195,7 +244,7 @@ class SteeringTests(JobFixture):
             self.job.report(ident, "READY\nContext: Review cache invalidation on rollback.\nCandidate: abc\nChecks: tests passed — Checkpoint abc")
         with self.assertRaisesRegex(ValueError, "suspended"):
             self.job.resolve(ident, "verified", "Reviewed", "abc", False, False)
-        self.job.resolve(ident, "retry", "Kept checkpoint abc", None, False, False)
+        self.job.resolve(ident, "retry", "Kept checkpoint abc", None, False, False, retry_reason="checkpoint")
         with self.assertRaisesRegex(ValueError, "suspended"):
             self.job.dispatch("implement", "coder")
         with self.assertRaisesRegex(ValueError, "revision"):
@@ -514,7 +563,7 @@ class SteeringTests(JobFixture):
         self.job.save()
         self.assertFalse(queue_hint(self.path, {}).workers)
 
-    def test_coder_must_keep_working_or_ask_an_actionable_question(self):
+    def test_coder_cannot_stop_for_design_questions(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
@@ -530,25 +579,38 @@ class SteeringTests(JobFixture):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     self.job.report(ident, invalid)
                 self.assertNotIn("report", self.job.assignments[ident])
-            self.job.report(ident, "DESIGN QUESTION\nQuestion: Should duplicate writes fail?\nReason: The contract permits conflicting caller outcomes.\n"
-                            "Impact: Replay tests need a contract.\nEvidence: Interfaces omits replay.\nCheckpoint: abc")
-        self.assertIn("designer", self.job.queue({})[0]["reason"])
-        with self.assertRaisesRegex(ValueError, "Resolve the question"):
-            self.job.resolve(ident, "verified", "Checked", "abc", False, False)
+            with self.assertRaisesRegex(ValueError, "finish the candidate"):
+                self.job.report(ident, "DESIGN QUESTION\nQuestion: Should duplicate writes fail?\nReason: Ambiguous.\n"
+                                "Impact: Replay tests need a contract.\nEvidence: Interfaces omits replay.\nCheckpoint: abc")
+            self.assertNotIn("report", self.load().assignments[ident])
+            self.job.report(ident, "READY\nContext: Preserved replay semantics.\nCandidate: abc\nChecks: passed")
+        self.assertIn("independent review", self.job.queue({})[0]["reason"])
 
     def test_worker_blocked_report_leads_to_prerequisites_and_parallel_dispatch(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
             self.job.start(ident)
-            self.job.report(ident, "BLOCKED\nReason: The backend is outside my write scope.\nQuestion: Can you schedule the checkout backend?\n"
-                            "Prerequisite: Checkout requires the backend.\nEvidence: No backend in tree.\nCheckpoint: abc")
+            self.runtime.send.reset_mock()
+            for prerequisite in ("Continue implementation and run the agreed end-to-end verification.",
+                                 "This is an unfinished in-scope implementation dependency.",
+                                 "No safe external blocker exists to report."):
+                with self.subTest(prerequisite=prerequisite), self.assertRaisesRegex(ValueError, "Continue"):
+                    self.job.report(ident, f"BLOCKED\nReason: Tests remain.\nMissing: dependency\n"
+                                    f"Prerequisite: {prerequisite}\nProvider: Storage team\n"
+                                    "Prevented: Test checkout.\nEvidence: Test failed.\nCheckpoint: abc")
+                self.assertNotIn("report", self.job.assignments[ident])
+                self.assertNotIn("reported_at", self.job.assignments[ident])
+                self.runtime.send.assert_not_called()
+            self.job.report(ident, "BLOCKED\nReason: The backend is outside my write scope.\nMissing: dependency\n"
+                            "Prerequisite: Checkout API.\nProvider: Storage team\n"
+                            "Prevented: Run checkout against the backend.\nEvidence: No backend in tree.\nCheckpoint: abc")
         self.assertFalse(self.job.blocked)
         self.assertEqual(self.job.queue({})[0]["state"], "reported")
         self.assertIn("Investigate", self.job.queue({})[0]["reason"])
         with self.assertRaisesRegex(ValueError, "active assignments"):
             self.job.decide("blocked", "Backend required")
-        self.job.resolve(ident, "retry", "In scope. Schedule backend first", None, False, True)
+        self.job.resolve(ident, "retry", "In scope. Schedule backend first", None, False, True, retry_reason="dependency")
         self.job.reopen("implement.approve", "Add backend dependency")
         brief = self.project / "brief.json"
         for item, dependencies in (("checkout", []), ("network", []), ("lifecycle", ["network"]),

@@ -22,11 +22,22 @@ Each delegated stage moves from awaiting acknowledgement to active work through 
 - Open a task to see each delegated attempt's dispatch delay, worker time, resolution delay and total time from dispatch to resolution. Each interval appears once both events are recorded. Compare short worker times with the surrounding delays when evaluating assignment size. Delays can include waiting for an available orchestrator.
 - In the reader, `]` and `[` jump between assignments, newest first. Press `r` for raw messages with protocol headers, setup instructions and reply commands. Use `job message <id>` for saved messages.
 
+## Efficiency
+
+Press `e` in the overview for job efficiency, `r` for raw data and Esc to return. Run `job efficiency` for the same JSON. The report reads the ledger without contacting workers.
+
+- Count integrated outcomes, including each outcome in a shared integration. Handoffs include all saved delegated reports across roles and retries. Per-outcome figures divide job totals by integrated outcomes and include unfinished work.
+- Review returns count retries classified as `review` and local `--review-finding` reopens. One return can contain several defects. Reopens count directly reopened outcomes. Inspect each retry reason and diagnosis in task history.
+- Redispatch wait sums the intervals from a retry report to the next dispatch of that stage. Intervals can overlap or include useful work. Wall time runs from initialization to completion or now, including pauses.
+- Worker reading volume counts guide and scoped blueprint characters sent inline or returned by explicit recovery. Repeats match path and content within retained sessions. Fresh contexts reset the comparison. Older assignments can lack readings, timings or classifications.
+
+At closure, record measured cumulative job tokens per participating slot, including the lead. For example, `job usage coder-1 --tokens 82000 --source 'Pi job sessions, including cache reads'`. Include earlier sessions on that slot. Repeating a total replaces the observation. Use the same accounting for each provider and solo baseline. Omit unavailable counts. The CLI does not infer tokens from characters or terminal activity. Missing counts and observations predating later assignment activity suppress affected totals. A dash or JSON `null` means unavailable.
+
 ## Steering state
 
 The dashboard starts in `standby` and refreshes the roster and backlog without sending reminders or consuming monitoring runtime. Adding jobs, loading guides and changing workers leave steering off. Only the orchestrator can run `job queue start` to begin supervision of unfinished work. Repeating the command during a run preserves the timers. A temporary idle turn while waiting for a report keeps the run active.
 
-Run `job queue stop` when intentionally stopping execution. This blocks new dispatches and assignment retries, leaves the dashboard live, preserves assignments and suppresses all reminders. It does not interrupt workers. The display reflects changes at the next poll. Blocking the job, completing it, stopping the server or shutting it down also ends the run. After a pause or human blocker, restore server readiness and run `job queue start` when resuming execution. Standalone watchdogs retain their original behavior.
+Run `job queue stop` when intentionally stopping execution. This blocks new dispatches and assignment retries, leaves the dashboard live, preserves assignments and suppresses all reminders. It does not interrupt workers. The display reflects changes at the next poll. Blocking the job, completing it, stopping the server or shutting it down also ends the run. After a pause or human blocker, restore server readiness and run `job queue start` when resuming execution. Standalone watchdogs lack an assignment ledger and never route worker errors to the lead.
 
 Use `job server status` to distinguish the live dashboard from reminder delivery. `steering` shows whether the monitor can send reminders. When every unfinished branch depends on an explicitly blocked stage and no assignments or design revisions remain to reconcile, the server keeps observing the roster and suppresses all reminders. It displays `steering blocked` and automatically rechecks after a stage reopens or independent work appears. This leaves the job open. One blocked task leaves other branches running.
 

@@ -58,6 +58,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn(static, fresh)
             self.assertNotIn(static, retained)
 
+    def test_parent_reporting_override_survives_continuation_and_recovery(self):
+        for snapshots, prior in (([], None), ([], "previous"), (None, None)):
+            text = self.assignment(snapshots=snapshots, continuation=prior)
+            self.assertIn("Never use hc send or send progress", text)
+            self.assertIn("Only the final job report", text)
+            self.assertIn(" report --assignment ", text.splitlines()[-1])
+
     def test_direct_coder_continuation_still_validates_the_retained_reply_format(self):
         args = self.assignment_args | {"recipient": protocol.Endpoint("coder", "t2", "coder")}
         guide = protocol.REFERENCES / "roles/worker.md"
@@ -67,6 +74,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn(guide.read_text().strip(), fresh)
         self.assertNotIn("Reading:", continued)
         for text in (fresh, continued):
+            self.assertIn("Resolve design gaps locally", text)
             with self.assertRaises(ValueError):
                 protocol.render_report(text, "READY", require_skills_read=False)
 
@@ -104,6 +112,18 @@ class ProtocolTests(unittest.TestCase):
                         protocol.validate_coder_reply("\n".join([status, *lines[:index], *lines[index + 1:]]))
         with self.assertRaises(ValueError):
             protocol.validate_coder_reply(examples[0].replace("Context:", "Reason:"))
+
+    def test_blocker_requires_an_outside_provider_and_prevented_action_since_v7(self):
+        old = ("BLOCKED\nReason: Database access denied.\nMissing: permission\n"
+               "Prerequisite: Database grant\nEvidence: Local fixture lacks driver.\nCheckpoint: abc")
+        protocol.validate_coder_reply(old, version=6)
+        with self.assertRaisesRegex(ValueError, "Provider"):
+            protocol.validate_coder_reply(old)
+        current = old.replace("Evidence:", "Provider: Database owner\nPrevented: Run TestRead\nEvidence:")
+        protocol.validate_coder_reply(current)
+        for provider in ("self", "Me", "the worker", "unknown"):
+            with self.subTest(provider=provider), self.assertRaises(ValueError):
+                protocol.validate_coder_reply(current.replace("Database owner", provider))
 
     def test_coder_rejects_obvious_non_answers_and_requests_to_continue(self):
         ready = "READY\nContext: Review replay behavior\nCandidate: abc123\nChecks: tests failed then passed on rerun"

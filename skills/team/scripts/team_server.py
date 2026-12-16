@@ -840,7 +840,13 @@ class Engine:
             return self.send_assignment_reminder(worker, send)
 
     def send_assignment_reminder(self, worker, send):
-        body = "Recall your assignment target and your to-do list from memory. Continue your work."
+        body = ("Recall your assignment target and your to-do list from memory. Continue all feasible work. "
+                "If stuck, check what failed before repeating it. Only when no authorized step remains and "
+                "an outside prerequisite is missing or evidence conflicts with a requirement, use job report "
+                "to send BLOCKED to the lead. Give evidence and ask what is needed or whether that requirement applies.")
+        if worker.role == "coder":
+            body += (" For scope conflicts use Missing: dependency, Provider: Lead and put the question in Prerequisite. "
+                     "Resolve implementation choices yourself.")
         number = self.state.get("assignment_reminders", 0) + 1
         self.state["assignment_reminders"] = number
         self.save()

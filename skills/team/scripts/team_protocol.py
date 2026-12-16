@@ -223,7 +223,7 @@ CODER_FIELDS = {
     "BLOCKED": {
         "Reason": "why you cannot proceed after trying authorized alternatives",
         "Missing": "resource, permission or dependency",
-        "Prerequisite": "specific capability you lack authority or access to supply",
+        "Prerequisite": "specific outside intervention or question about a conflicting requirement",
         "Provider": "other owner or service that must supply it",
         "Prevented": "specific assigned action you cannot perform without it",
         "Evidence": "attempts, observed failure and alternatives tried",
@@ -236,7 +236,8 @@ investigate failures, fix what you can and rerun affected checks. Keep checkpoin
 Choose a defensible in-scope implementation and document assumptions for review. Never ask for a design ruling.
 Finish all independent work first. Send exactly one matching reply in the order shown.
 READY delivers the complete candidate for independent review.
-BLOCKED requires a prerequisite outside your authority. Build missing in-scope code and tests yourself.
+BLOCKED requires an outside prerequisite. For a proven scope conflict use Missing: dependency,
+Provider: Lead and ask in Prerequisite whether the requirement applies. Build in-scope code and tests yourself.
 Replace every placeholder. After confirming delivery, end your turn and leave the session open.
 
 """ + "\n\n".join(
@@ -247,6 +248,8 @@ Replace every placeholder. After confirming delivery, end your turn and leave th
 
 def validate_blocker(values):
     # Reject clear contradictions. The lead still verifies scope and provider evidence.
+    if re.fullmatch(r"(?:can|may|should) (?:i|we) (?:continue|proceed)[?？. ]*", values["Prerequisite"], re.I):
+        raise ValueError("Continue authorized work without asking permission")
     if values["Provider"].casefold().strip(" .") in {
             "i", "me", "myself", "self", "worker", "the worker", "coder", "the coder", "no one", "nobody"}:
         raise ValueError("Continue work you own. BLOCKED requires an outside provider.")

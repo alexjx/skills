@@ -355,8 +355,13 @@ class SteeringTests(JobFixture):
         for expected in ("TEAM_SERVER_WORKER_RECONCILE", "To: coder | t3 | coder", ident,
                          "Job/item: ", "/implement", "In response to: " + ident):
             self.assertIn(expected, message)
-        self.assertEqual(message.split("\n\n", 1)[1],
-                         "Recall your assignment target and your to-do list from memory. Continue your work.")
+        body = message.split("\n\n", 1)[1]
+        for phrase in ("target and your to-do list from memory", "Continue all feasible work",
+                       "Only when no authorized step remains", "outside prerequisite", "evidence conflicts",
+                       "job report", "BLOCKED to the lead", "whether that requirement applies",
+                       "Missing: dependency", "question in Prerequisite"):
+            self.assertIn(phrase, body)
+        self.assertNotIn("hc send", body)
         send.call_args.kwargs["before_send"]()
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         for now in range(150, 240, 10):
@@ -612,6 +617,30 @@ class SteeringTests(JobFixture):
             self.assertNotIn("report", self.load().assignments[ident])
             self.job.report(ident, "READY\nContext: Preserved replay semantics.\nCandidate: abc\nChecks: passed")
         self.assertIn("independent review", self.job.queue({})[0]["reason"])
+
+    def test_scope_conflict_goes_to_lead_once_and_ends_worker_reminders(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        question = "Does exact reclamation satisfy cleanup when storage was already reserved?"
+        report = ("BLOCKED\nReason: Reservation contradicts the required no-effect proof.\n"
+                  f"Missing: dependency\nPrerequisite: {question}\nProvider: Lead\n"
+                  "Prevented: Verify the no-effect path.\nEvidence: Reserve precedes issue. Reclaim passed.\n"
+                  "Checkpoint: abc123")
+        self.runtime.send.reset_mock()
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
+            with self.assertRaisesRegex(ValueError, "Continue authorized work"):
+                self.job.report(ident, report.replace(question, "Should I continue?"))
+            self.runtime.send.assert_not_called()
+            self.job.report(ident, report)
+            self.job.report(ident, report)
+        self.runtime.send.assert_called_once()
+        saved = self.load().assignments[ident]["report"]["text"]
+        self.assertIn("To: lead | t1 | orchestrator", saved)
+        self.assertIn(question, saved)
+        hint = queue_hint(self.path, {"t1": AgentObservation("idle")})
+        self.assertFalse(hint.workers)
+        self.assertIn("Reconcile report", hint.hint)
 
     def test_worker_blocked_report_leads_to_prerequisites_and_parallel_dispatch(self):
         self.command("queue", "start")

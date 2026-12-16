@@ -521,6 +521,7 @@ Check that --limit 0 exits with status 2.
         expect_screen(workers["coder"], "WORKER_RECONCILE_RECEIVED")
         reminder = (folder / "coder" / "received").read_bytes().split(b"Type: TEAM_SERVER_WORKER_RECONCILE", 1)[1]
         assert b"your assignment target and your to-do list from memory. Continue" in reminder
+        assert b"job report" in reminder and b"BLOCKED to the lead" in reminder and b"Provider: Lead" in reminder
         deadline = time.monotonic() + 12
         received = folder / "coder" / "received"
         while received.read_bytes().count(b"Type: TEAM_SERVER_WORKER_RECONCILE") < 2:

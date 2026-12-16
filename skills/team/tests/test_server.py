@@ -746,13 +746,32 @@ class FileTests(unittest.TestCase):
         snapshot.assert_called_once()
         self.assertEqual(w.load_state(self.config)["outcome"], "stopped")
 
-    def test_worker_errors_never_alert_the_lead_without_an_assignment_ledger(self):
-        for terminal in (None, "t9"):
-            for lead in ("idle", "done", "working"):
-                with self.subTest(terminal=terminal, lead=lead):
-                    engine = w.Engine(self.config, terminal)
-                    for now in range(0, 101, 10):
-                        engine.step({"t1": lead, "t2": "error"}, now, lambda *a, **kw: self.fail(a))
+    def test_worker_error_alert_survives_restart_and_rearms_after_recovery(self):
+        engine = w.Engine(self.config)
+        states = {"t1": "done", "t2": "error"}
+        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
+            engine.step(dict(states, t1="blocked"), 0, send)
+            send.assert_not_called()
+            engine.step(states, 10, send)
+            engine = w.Engine(self.config)
+            engine.step(states, 20, send)
+            send.assert_called_once()
+            self.assertIn("WATCHDOG_WORKER_ERROR", send.call_args.args[0])
+            self.assertIn("hc read --lines 100 t2", send.call_args.args[0])
+            engine.step(dict(states, t2="working"), 30, send)
+            engine.step(dict(states, t1="working"), 40, send)
+            self.assertEqual(send.call_count, 2)
+
+    def test_worker_error_retries_rejected_but_not_uncertain_delivery(self):
+        engine = w.Engine(self.config)
+        states = {"t1": "idle", "t2": "error"}
+        with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("busy"), TimeoutError()]) as send:
+            with self.assertRaises(w.DeliveryNotAttempted):
+                engine.step(states, 0, send)
+            with self.assertRaises(TimeoutError):
+                engine.step(states, 10, send)
+            w.Engine(self.config).step(states, 20, send)
+            self.assertEqual(send.call_count, 2)
 
     def test_shutdown_marks_stopped_not_complete(self):
         stop = w.threading.Event()

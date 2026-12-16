@@ -18,6 +18,8 @@ buffer = b""
 working_until = 0
 current_cwd = None
 notification_markers = {
+    b"Type: WATCHDOG_WORKER_ERROR": b"WORKER_ERROR_RECEIVED",
+    b"Type: TEAM_SERVER_WORKER_ERROR": b"WORKER_ERROR_RECEIVED",
     b"Team session. Ignore template instructions": b"TEAM_STARTUP_RECEIVED",
     b"Type: TEAM_SERVER_WORKER_RECONCILE": b"WORKER_RECONCILE_RECEIVED",
     b"Type: WATCHDOG_RECONCILE": b"WATCHDOG_REMINDER_RECEIVED",

@@ -178,7 +178,7 @@ class SteeringTests(JobFixture):
         self.job.dispatch("implement", "coder")
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         hint = queue_hint(self.path, {})
-        states = {"t1": "idle", "t3": "error"}
+        states = {"t1": "idle", "t3": "done"}
 
         def route(statuses, worker=None):
             self.assertEqual(worker.terminal, "t3")
@@ -262,7 +262,7 @@ class SteeringTests(JobFixture):
         self.assertIn("retention period", self.command("item", "implement")["block_check"])
         self.assertTrue(work_blocked(self.job))
         self.assertEqual(queue_hint(self.path, {}), Steering("blocked"))
-        engine = Engine(self.job.spec.config, "t9")
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         send = Mock(return_value={"turn": 1})
         for now in range(0, 900, 10):
             engine.step({"t1": "working" if now < 700 else "idle", "t2": "error"}, now, send, steering=Steering("blocked"))
@@ -485,6 +485,33 @@ class SteeringTests(JobFixture):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args.kwargs["worker"].assignment, ident)
 
+    def test_error_alert_identifies_open_assignment_and_keeps_recovery_direct(self):
+        self.command("queue", "start")
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=1)
+        engine = Engine(cfg, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        hint = queue_hint(self.path, {})
+        states = {"t1": "working", "t2": "error", "t3": "error"}
+        for now in range(0, 121, 10):
+            engine.step(states, now, send, steering=hint)
+        alert, *reminders = send.call_args_list
+        self.assertIn("TEAM_SERVER_WORKER_ERROR", alert.args[0])
+        self.assertIn("To: t1 | t1 | orchestrator", alert.args[0])
+        self.assertIn(ident, alert.args[0])
+        self.assertNotIn("t2", alert.args[0])
+        alert.kwargs["before_send"]()
+        self.assertEqual(len(reminders), 3)
+        for call in reminders:
+            self.assertEqual(call.kwargs["worker"].terminal, "t3")
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
+            self.job.ack(ident)
+            self.job.report(ident, "READY\nContext: Cache update\nCandidate: abc\nChecks: passed")
+        with self.assertRaises(DeliveryNotAttempted):
+            alert.kwargs["before_send"]()
+        engine.step(states, 130, send, steering=queue_hint(self.path, {}))
+        self.assertEqual(send.call_count, 4)
+
     def test_failed_and_ambiguous_reminders_retry_only_to_still_stopped_worker(self):
         self.command("queue", "start")
         self.job.dispatch("implement", "coder")
@@ -492,7 +519,7 @@ class SteeringTests(JobFixture):
         engine = Engine(cfg, "t9", job_file=self.path)
         send = Mock(side_effect=[RuntimeError("timeout"), DeliveryNotAttempted("route"), {"turn": 1}])
         hint = queue_hint(self.path, {})
-        states = {"t1": "idle", "t3": "error"}
+        states = {"t1": "idle", "t3": "done"}
         for now in range(0, 121, 10):
             if now in {20, 70}:
                 with self.assertRaises(RuntimeError if now == 20 else DeliveryNotAttempted):

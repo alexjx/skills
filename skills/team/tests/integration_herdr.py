@@ -121,6 +121,12 @@ def run():
     hc("wait", watcher, "--timeout", "1")
     assert hc("get", watcher)["state"] == "live", "Blocked worker must not stop watchdog"
     assert json.loads(Path(cfg["state"]).read_text())["reminders"] == 0
+    controls[1].write_text("error")
+    wait_state(agents[1], "error")
+    expect_screen(agents[0], "WORKER_ERROR_RECEIVED")
+    wait_state(agents[0], "done")
+    alert = (SCRATCH / "orchestrator.received").read_bytes()
+    assert alert.count(b"Type: WATCHDOG_WORKER_ERROR") == 1 and f"hc read --lines 100 {agents[1]}".encode() in alert
     controls[1].write_text("done")
     wait_state(agents[1], "done")
     hc("wait", agents[0], "--output", "WATCHDOG_REMINDER_RECEIVED", "--timeout", "15")

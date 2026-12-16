@@ -738,7 +738,9 @@ class Engine:
         idle_snapshot = {self.cfg.orchestrator: orchestrator_status} if steering.actionable else snapshot
         ready = self.idle_gate.observe(idle_snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
-        if self.job_file and self.reconcile_assignments(steering, snapshot, now, send):
+        resumed_worker = self.job_file and self.reconcile_assignments(steering, snapshot, now, send)
+        alerted = self.notify_worker_errors(steering, snapshot, send)
+        if resumed_worker or alerted:
             self.idle_gate.reset()
             return "sent"
         if self.job_file and steering.workers and not steering.actionable:
@@ -845,6 +847,43 @@ class Engine:
         return self.send_reminder(send, "TEAM_SERVER_WORKER_RECONCILE", "Resume open assignment",
                                   number, body, channel=".assignment", worker=worker, statuses=STOPPED_WORKER_STATES)
 
+    def notify_worker_errors(self, steering, snapshot, send):
+        # A terminal error is a diagnostic event. Never escalate inactivity or failed reminders.
+        assignments = {worker.terminal: worker for worker in steering.workers}
+        targets = assignments if self.job_file else snapshot
+        lead = self.cfg.orchestrator
+        prior = self.state.get("error_notices", {})
+        active = {terminal: assignments[terminal].assignment if self.job_file else terminal
+                  for terminal in targets if terminal != lead}
+        retained = {terminal: key for terminal, key in active.items()
+                    if prior.get(terminal) == key and snapshot.get(terminal) in {"error", "missing", None}}
+        if retained != prior:
+            self.state["error_notices"] = retained
+            self.save()
+        failed = sorted(t for t in active if snapshot.get(t) == "error" and t not in retained)
+        allowed = QUIET_STATES | WORKING_STATES
+        if not failed or snapshot.get(lead) not in allowed | {"changed"}:
+            return
+        lines = ["Herdr reported worker error status. Automatic worker reminders continue."
+                 if self.job_file else "Herdr reported worker error status."]
+        for terminal in failed:
+            worker = assignments.get(terminal)
+            label = f"{worker.name} ({worker.assignment})" if worker else "Worker"
+            lines.append(f"{label} on {terminal}. Inspect with hc read --lines 100 {terminal}")
+        number = self.state.get("worker_error_reminders", 0) + 1
+        # Persist before delivery to avoid duplicates after an ambiguous response.
+        self.state.update(error_notices={**retained, **{t: active[t] for t in failed}},
+                          worker_error_reminders=number)
+        self.save()
+        try:
+            return self.send_reminder(send, "WATCHDOG_WORKER_ERROR", "Worker error", number,
+                                      "\n".join(lines), channel=".worker-error", statuses=allowed,
+                                      affected=tuple(assignments[t] for t in failed if t in assignments))
+        except DeliveryNotAttempted:
+            self.state.update(error_notices=retained, worker_error_reminders=number - 1)
+            self.save()
+            raise
+
     def remind_working(self, send):
         number = self.state["working_reminders"] + 1
         self.state.update(working_reminder_attempted=True, working_reminders=number)
@@ -859,17 +898,17 @@ class Engine:
             self.save()
             raise
 
-    def confirm_steering(self, worker=None):
+    def confirm_steering(self, worker=None, affected=()):
         # A block can arrive during a slow snapshot or working-history check.
         if self.state.get("terminal") and read_decision(self.cfg):
             raise DeliveryNotAttempted("Steering stopped by the job decision")
         if self.job_file:
             from team_job import state_path
             try:
-                if worker:
+                if worker or affected:
                     from team_job import Job
                     job = Job(self.job_file)
-                    if worker not in open_assignments(job):
+                    if not set((worker,) if worker else affected).issubset(open_assignments(job)):
                         raise DeliveryNotAttempted("Worker assignment changed")
                     run = job.state.get("queue_run")
                 else:
@@ -879,7 +918,7 @@ class Engine:
             if not run or run != self.state.get("queue_run"):
                 raise DeliveryNotAttempted("Queue execution stopped or changed")
 
-    def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
+    def send_reminder(self, send, kind, subject, number, body, *, channel="", affected=(), **delivery):
         role = "watchdog"
         if self.state.get("terminal"):
             role = "team-server"
@@ -898,7 +937,7 @@ class Engine:
         summary = f"{subject} to {recipient} (#{number})"
         if self.job_file:
             # Herdr checks the live route first. A stop can arrive during those calls.
-            delivery["before_send"] = lambda: self.confirm_steering(worker)
+            delivery["before_send"] = lambda: self.confirm_steering(worker, affected)
         else:
             self.confirm_steering()
         emit("Sending", summary)

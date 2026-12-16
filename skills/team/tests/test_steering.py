@@ -124,20 +124,24 @@ class SteeringTests(JobFixture):
             engine.step({"t1": "idle", "t2": "error"}, now, send, steering=queue_hint(self.path, {}))
         send.assert_not_called()
 
-    def test_stop_during_route_check_prevents_worker_error_delivery(self):
+    def test_stop_during_route_check_prevents_worker_reminder(self):
         self.command("queue", "start")
+        self.job.dispatch("implement", "coder")
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        hint = queue_hint(self.path, {})
+        states = {"t1": "idle", "t3": "error"}
 
         def route(statuses, worker=None):
+            self.assertEqual(worker.terminal, "t3")
             self.command("queue", "stop")
-            return ["t1"]
+            return ["t3"]
 
-        with patch.object(engine.client, "delivery_route", side_effect=route), \
-                patch.object(engine.client, "call") as call, self.assertRaises(DeliveryNotAttempted):
-            engine.step({"t1": "idle", "t2": "error"}, 0, engine.client.send,
-                        steering=queue_hint(self.path, {}))
+        with patch.object(engine.client, "delivery_route", side_effect=route), patch.object(engine.client, "call") as call:
+            for now in range(0, 60, 10):
+                engine.step(states, now, engine.client.send, steering=hint)
+            with self.assertRaises(DeliveryNotAttempted):
+                engine.step(states, 60, engine.client.send, steering=hint)
         call.assert_not_called()
-        self.assertEqual(engine.state["worker_error_reminders"], 0)
 
     def test_active_design_and_revision_keep_steering_without_queue_rows(self):
         self.command("queue", "remove", "implement", "--reason", "User withdrew task")
@@ -221,7 +225,15 @@ class SteeringTests(JobFixture):
         self.assertFalse(work_blocked(self.job))
         engine.step({"t1": "idle", "t2": "error"}, 910, send)
         self.assertEqual(engine.state["steering"], "enabled")
+        send.assert_not_called()
+        states = {"t1": "idle", "t2": "error", "t3": "idle"}
+        hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
+        self.assertTrue(hint.actionable)
+        for now in range(920, 981, 10):
+            engine.step(states, now, send, steering=hint)
         send.assert_called_once()
+        self.assertIn("Dispatch", send.call_args.args[0])
+        self.assertNotIn("t2", send.call_args.args[0])
 
     def test_a_busy_worker_does_not_hide_available_capacity(self):
         self.command("queue", "start")
@@ -292,11 +304,10 @@ class SteeringTests(JobFixture):
         send.assert_called_once()
         message = send.call_args.args[0]
         for expected in ("TEAM_SERVER_WORKER_RECONCILE", "To: coder | t3 | coder", ident,
-                         "goal", "remaining tasks", "Continue from your current context",
-                         "No report is recorded", "job report", "Never use hc send"):
+                         "Job/item: ", "/implement", "In response to: " + ident):
             self.assertIn(expected, message)
-        for command in ("--assignment", "job start", "team_job.py"):
-            self.assertNotIn(command, message)
+        self.assertEqual(message.split("\n\n", 1)[1],
+                         "Recall your assignment target and your to-do list from memory. Continue your work.")
         send.call_args.kwargs["before_send"]()
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         for now in range(150, 240, 10):
@@ -316,23 +327,24 @@ class SteeringTests(JobFixture):
             poll(now)
         self.assertEqual(send.call_count, 2)
 
-    def test_unanswered_reminders_are_bounded_and_escalated(self):
+    def test_unanswered_reminders_continue_to_worker_only_with_idle_lead(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
-        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=2)
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=1)
         engine = Engine(cfg, "t9", job_file=self.path)
         send = Mock(return_value={"turn": 1})
-        hint = queue_hint(self.path, {})
-        states = {"t1": "working", "t3": "idle"}
-        for now in range(0, 201, 10):
+        states = {"t1": "idle", "t3": "idle"}
+        hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
+        self.assertFalse(hint.actionable)
+        for now in range(0, 351, 10):
             engine.step(states, now, send, steering=hint)
-            expected = sum(now >= threshold for threshold in (20, 70, 120))
-            self.assertEqual(send.call_count, expected)
-        self.assertEqual([call.args[0].splitlines()[0] for call in send.call_args_list],
-                         ["Type: TEAM_SERVER_WORKER_RECONCILE"] * 2 + ["Type: TEAM_SERVER_WORKER_RECOVERY"])
-        self.assertIn(ident, send.call_args.args[0])
-        self.assertNotIn("worker", send.call_args.kwargs)
-        send.call_args.kwargs["before_send"]()
+            self.assertEqual(send.call_count, sum(now >= threshold for threshold in range(20, 351, 50)))
+        self.assertGreater(send.call_count, 6)
+        for call in send.call_args_list:
+            self.assertIn("Type: TEAM_SERVER_WORKER_RECONCILE", call.args[0])
+            self.assertIn("To: coder | t3 | coder", call.args[0])
+            self.assertEqual(call.kwargs["worker"].assignment, ident)
+            call.kwargs["before_send"]()
 
     def test_report_is_durable_before_notification_even_when_delivery_fails(self):
         self.command("queue", "start")
@@ -359,7 +371,7 @@ class SteeringTests(JobFixture):
         current.recover_delivery(ident + ".report", "retry", "Confirmed notification was rejected")
         self.assertEqual(current.active_status()[ident]["report"], "sent")
 
-    def test_acknowledgement_changes_the_reminder_and_invalidates_an_inflight_send(self):
+    def test_acknowledgement_invalidates_inflight_send_and_keeps_the_same_memory_prompt(self):
         self.command("queue", "start")
         ident = self.job.dispatch("implement", "coder")["message_id"]
         hint = queue_hint(self.path, {})
@@ -371,7 +383,7 @@ class SteeringTests(JobFixture):
             engine.step(states, now, send, steering=hint)
         send.assert_called_once()
         message = send.call_args.args[0]
-        self.assertIn("original job ack command", message)
+        self.assertNotIn("job ack", message)
         self.assertNotIn("job start", message)
         self.assertNotIn("job message", message)
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t3"}):
@@ -384,7 +396,7 @@ class SteeringTests(JobFixture):
             engine.step(states, now, send, steering=hint)
         self.assertEqual(send.call_count, 2)
         self.assertNotIn("job ack", send.call_args.args[0])
-        self.assertIn("job report", send.call_args.args[0])
+        self.assertEqual(message.split("\n\n")[1], send.call_args.args[0].split("\n\n")[1])
 
     def test_legacy_direct_delivery_needs_no_open_phase(self):
         self.command("queue", "start")
@@ -401,68 +413,75 @@ class SteeringTests(JobFixture):
         send = Mock(return_value={"turn": 1})
         for now in range(0, 61, 10):
             engine.step({"t1": "working", "t3": "idle"}, now, send, steering=hint)
-        self.assertIn("original assignment notice", send.call_args.args[0])
+        self.assertIn("from memory", send.call_args.args[0])
         self.assertNotIn("--assignment", send.call_args.args[0])
 
-    def test_assignment_budget_resets_thirty_minutes_after_last_direct_send_across_restart(self):
+    def test_restart_ignores_old_budget_and_retries_directly_after_cooldown(self):
         self.command("queue", "start")
-        self.job.dispatch("implement", "coder")
-        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=2)
+        ident = self.job.dispatch("implement", "coder")["message_id"]
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40, max_reminders=1)
         engine = Engine(cfg, "t9", job_file=self.path)
         send = Mock(return_value={"turn": 1})
         hint = queue_hint(self.path, {})
-        states = {"t1": "working", "t3": "idle"}
-        with patch("team_server.time.time") as wall:
-            for now in range(0, 121, 10):
-                wall.return_value = 1000 + now
-                engine.step(states, now, send, steering=hint)
-            self.assertEqual(send.call_count, 3)
-            self.assertIn("WORKER_RECOVERY", send.call_args.args[0])
-            engine = Engine(cfg, "t9", job_file=self.path)
-            send.reset_mock()
-            # The last direct send was at 1070. The recovery alert at 1120 is independent.
-            for now in range(0, 51, 10):
-                wall.return_value = 2819 + now
-                engine.step(states, now, send, steering=hint)
-            send.assert_not_called()
-            wall.return_value = 2870
-            engine.step(states, 51, send, steering=hint)
-            send.assert_called_once()
-            self.assertIn("WORKER_RECONCILE", send.call_args.args[0])
+        states = {"t1": "working", "t3": "done"}
+        for now in range(0, 21, 10):
+            engine.step(states, now, send, steering=hint)
+        engine.state["assignment_recovery"][ident].update(attempts=100, uncertain=True, alert="exhausted")
+        engine.save()
+        engine = Engine(cfg, "t9", job_file=self.path)
+        for now in range(30, 70, 10):
+            engine.step(states, now, send, steering=hint)
+        send.assert_called_once()
+        engine.step(states, 70, send, steering=hint)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args.kwargs["worker"].assignment, ident)
 
-    def test_ambiguous_worker_reminder_requires_inspection_instead_of_resending(self):
+    def test_failed_and_ambiguous_reminders_retry_only_to_still_stopped_worker(self):
+        self.command("queue", "start")
+        self.job.dispatch("implement", "coder")
+        cfg = replace(self.job.spec.config, idle_seconds=20, cooldown_seconds=40)
+        engine = Engine(cfg, "t9", job_file=self.path)
+        send = Mock(side_effect=[RuntimeError("timeout"), DeliveryNotAttempted("route"), {"turn": 1}])
+        hint = queue_hint(self.path, {})
+        states = {"t1": "idle", "t3": "error"}
+        for now in range(0, 121, 10):
+            if now in {20, 70}:
+                with self.assertRaises(RuntimeError if now == 20 else DeliveryNotAttempted):
+                    engine.step(states, now, send, steering=hint)
+            else:
+                engine.step(states, now, send, steering=hint)
+        self.assertEqual(send.call_count, 3)
+        for call in send.call_args_list:
+            self.assertEqual(call.kwargs["worker"].terminal, "t3")
+
+    def test_missing_or_exited_terminal_waits_for_return_without_waking_lead(self):
         self.command("queue", "start")
         self.job.dispatch("implement", "coder")
         engine = Engine(self.job.spec.config, "t9", job_file=self.path)
-        send = Mock(side_effect=[RuntimeError("timeout"), {"turn": 1}])
-        hint = queue_hint(self.path, {})
-        states = {"t1": "working", "t3": "done"}
-        for now in range(0, 60, 10):
-            engine.step(states, now, send, steering=hint)
-        with self.assertRaisesRegex(RuntimeError, "timeout"):
-            engine.step(states, 60, send, steering=hint)
-        for now in range(70, 181, 10):
-            engine.step(states, now, send, steering=hint)
-        self.assertEqual(send.call_count, 2)
-        self.assertIn("delivery is uncertain", send.call_args.args[0])
-        self.assertNotIn("worker", send.call_args.kwargs)
-
-    def test_missing_assigned_terminal_alerts_lead_after_continuous_absence(self):
-        self.command("queue", "start")
-        ident = self.job.dispatch("implement", "coder")["message_id"]
-        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
         send = Mock(return_value={"turn": 1})
-        for now in range(0, 181, 10):
-            states = {"t1": "idle", "t2": "working", "t3": "working" if now == 30 else "missing"}
+        for now in range(0, 401, 10):
+            status = "missing" if now < 100 else "finished" if now < 220 else "blocked" if now < 340 else "idle"
+            states = {"t1": "idle", "t3": status}
             hint = queue_hint(self.path, {k: AgentObservation(v) for k, v in states.items()})
             engine.step(states, now, send, steering=hint)
-            self.assertEqual(send.call_count, int(now >= 100))
-        self.assertIn("TEAM_SERVER_WORKER_RECOVERY", send.call_args.args[0])
-        self.assertIn(ident, send.call_args.args[0])
-        self.assertNotIn("worker", send.call_args.kwargs)
-        self.command("queue", "stop")
-        with self.assertRaises(DeliveryNotAttempted):
-            send.call_args.kwargs["before_send"]()
+            self.assertEqual(send.call_count, int(now == 400))
+        self.assertEqual(send.call_args.kwargs["worker"].terminal, "t3")
+
+    def test_designer_gets_direct_role_specific_reminders(self):
+        self.job.reopen("design", "Revised plan")
+        self.command("queue", "start")
+        self.job.dispatch("design", "designer")
+        engine = Engine(self.job.spec.config, "t9", job_file=self.path)
+        send = Mock(return_value={"turn": 1})
+        hint = queue_hint(self.path, {})
+        for now in range(0, 71, 10):
+            engine.step({"t1": "idle", "t2": "idle"}, now, send, steering=hint)
+        send.assert_called_once()
+        message = send.call_args.args[0]
+        self.assertIn("To: designer | t2 | designer", message)
+        self.assertIn("your to-do list from memory", message)
+        self.assertNotIn("READY", message)
+        send.call_args.kwargs["before_send"]()
 
     def test_local_review_wakes_idle_lead_while_another_worker_is_busy(self):
         self.command("queue", "start")

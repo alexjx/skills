@@ -25,12 +25,11 @@ import time
 QUIET_STATES = {"idle", "done"}
 INACTIVE_STATES = QUIET_STATES | {"finished"}
 WORKING_STATES = {"working"}
-NOTIFIABLE_STATES = QUIET_STATES | WORKING_STATES
 TERMINAL_ID = re.compile(r"t[0-9a-z]+")
 ROLE_LABEL = "watchdog-role"
 ROLE_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 DEFAULT_COMMAND_TIMEOUT = 75
-ASSIGNMENT_REMINDER_RESET_SECONDS = 30 * 60
+STOPPED_WORKER_STATES = QUIET_STATES | {"error"}
 DEFAULT_ORCHESTRATOR_WORKING_SECONDS = 10 * 60
 PREVIOUS_ORCHESTRATOR_WORKING_SECONDS = 30 * 60
 ORCHESTRATOR_HISTORY_LINES = 100
@@ -315,8 +314,7 @@ def binding():
 def load_state(cfg):
     initial = {"version": 1, "config": cfg.fingerprint(), "binding": binding(),
                "pending": False, "reminders": 0, "idle_attempts": 0, "last_sent_wall": 0, "outcome": "monitoring",
-               "working_reminder_attempted": False, "working_reminders": 0,
-               "worker_error_alerted": [], "worker_error_reminders": 0}
+               "working_reminder_attempted": False, "working_reminders": 0}
     if not cfg.state.exists():
         return initial
     data = json.loads(cfg.state.read_text())
@@ -332,17 +330,12 @@ def load_state(cfg):
     data.setdefault("idle_attempts", 0)
     data.setdefault("working_reminder_attempted", False)
     data.setdefault("working_reminders", 0)
-    alerted = data.setdefault("worker_error_alerted", [])
-    data.setdefault("worker_error_reminders", 0)
     if (type(data.get("pending")) is not bool or type(data.get("reminders")) is not int
             or data["reminders"] < 0 or type(data["idle_attempts"]) is not int or data["idle_attempts"] < 0
             or not isinstance(data.get("last_sent_wall"), (int, float))
             or not math.isfinite(data["last_sent_wall"])
             or type(data["working_reminder_attempted"]) is not bool
-            or type(data["working_reminders"]) is not int or data["working_reminders"] < 0
-            or not isinstance(alerted, list)
-            or any(not isinstance(ident, str) or not TERMINAL_ID.fullmatch(ident) for ident in alerted)
-            or type(data["worker_error_reminders"]) is not int or data["worker_error_reminders"] < 0):
+            or type(data["working_reminders"]) is not int or data["working_reminders"] < 0):
         raise ValueError("Invalid Team Server state")
     return data
 
@@ -560,14 +553,14 @@ class HC:
             key, value = self.cfg.label.split("=", 1)
             labels = target.get("labels")
             if (target_cwd != worker.workspace or not isinstance(labels, dict)
-                    or labels.get(key) != value or labels.get(ROLE_LABEL) != "coder"):
+                    or labels.get(key) != value or labels.get(ROLE_LABEL) != worker.role):
                 raise RuntimeError("Worker workspace or assignment labels changed")
         status = target.get("status")
         word = status.get("state") if isinstance(status, dict) else status
         if word not in statuses:
             raise RuntimeError(f"Recipient status {word!r} does not allow this reminder")
-        # hc supports --if idle/working. For done, rely on the live status check above.
-        condition = ["--if", word] if word != "done" else []
+        # hc supports --if only for idle and working. Never force a blocked terminal.
+        condition = ["--if", word] if word in {"idle", "working"} else []
         return [*condition, recipient]
 
 
@@ -741,11 +734,14 @@ class Engine:
         idle_snapshot = {self.cfg.orchestrator: orchestrator_status} if steering.actionable else snapshot
         ready = self.idle_gate.observe(idle_snapshot, now)
         working_ready = self.working_gate.observe({self.cfg.orchestrator: orchestrator_status}, now)
-        if self.notify_worker_errors(snapshot, send):
-            return "sent"
         if self.job_file and self.reconcile_assignments(steering, snapshot, now, send):
             self.idle_gate.reset()
             return "sent"
+        if self.job_file and steering.workers and not steering.actionable:
+            # Waiting on an assignment is not a reason to wake the lead during cooldown.
+            self.idle_gate.reset()
+            self.working_gate.reset()
+            return "monitoring"
         if working_ready and not self.state["working_reminder_attempted"]:
             if self.client.has_recent_hc_message():
                 return "monitoring"
@@ -776,11 +772,8 @@ class Engine:
         if reason:
             return "monitoring"
         number = self.state["reminders"] + 1
-        workers = ", ".join(sorted(ident for ident in snapshot if ident != self.cfg.orchestrator)) or "none"
-        exited = ", ".join(sorted(ident for ident, state in snapshot.items() if state == "finished")) or "none"
-        body = (f"Workers: {workers}. Exited workers: {exited}.\n"
-                "Reconcile reports and checkpoints. Resolve blockers, dispatch eligible work and "
-                "finish local tasks. Verify the result before recording completion.")
+        body = ("Reconcile recorded reports, dispatch eligible work and finish local tasks. "
+                "Verify the result before recording completion.")
         if steering.hint:
             body = steering.hint + "\n\n" + body
         # Persist intent BEFORE sending: a crash/timeout cannot cause an automatic duplicate.
@@ -813,130 +806,40 @@ class Engine:
             for ident in stale:
                 del recovery[ident]
             self.save()
+        due = []
         for worker in steering.workers:
             ident = worker.assignment
             status = snapshot.get(worker.terminal, "missing")
-            absent = status in {"missing", "finished"}
             record = recovery.get(ident, {})
             if record.get("run") != steering.run or record.get("started") != worker.started:
-                record = {"run": steering.run, "started": worker.started, "attempts": 0}
+                record = {"run": steering.run, "started": worker.started}
                 recovery[ident] = record
                 self.assignment_gates.pop(ident, None)
-            if status == "working" and (record.get("alert") or record.get("cooldown")):
-                record.pop("alert", None)
-                record.pop("cooldown", None)
+            if status == "working" and record.pop("cooldown", None):
                 self.save()
-            states = {"missing", "finished"} if absent else QUIET_STATES
             gate = self.assignment_gates.get(ident)
-            if gate is None or gate.states != states:
-                gate = StatusGate(self.cfg.idle_seconds, self.cfg.poll_seconds, states)
+            if gate is None:
+                gate = StatusGate(self.cfg.idle_seconds, self.cfg.poll_seconds, STOPPED_WORKER_STATES)
                 self.assignment_gates[ident] = gate
-            gate.duration = self.cfg.idle_seconds
-            if not absent and record.get("cooldown"):
-                gate.duration = max(gate.duration, self.cfg.cooldown_seconds)
-            if not gate.observe({worker.terminal: status}, now):
-                continue
-            if (not absent and worker.role == "coder" and record["attempts"]
-                    and not record.get("uncertain") and not record.get("rejected")):
-                # Older ledgers have no timestamp. Start their quiet period on first observation.
-                if "last_direct_wall" not in record:
-                    record["last_direct_wall"] = time.time()
-                    self.save()
-                if time.time() - record["last_direct_wall"] >= ASSIGNMENT_REMINDER_RESET_SECONDS:
-                    record["attempts"] = 0
-                    record.pop("alert", None)
-            missing = "acknowledgement" if worker.ack_required and not worker.started else "report"
-            if absent:
-                reason = "worker terminal is missing or finished"
-            elif worker.role != "coder":
-                reason = f"{worker.role} is idle awaiting {missing}"
-            elif record.get("rejected"):
-                reason = "worker reminder route was rejected"
-            elif record.get("uncertain"):
-                reason = "reminder delivery is uncertain"
-            elif record["attempts"] >= self.cfg.max_reminders:
-                reason = f"worker reminder limit reached awaiting {missing}"
-            else:
-                reason = None
-            if reason:
-                if record.get("alert") == reason or snapshot.get(self.cfg.orchestrator) not in NOTIFIABLE_STATES:
-                    continue
+            gate.duration = max(self.cfg.idle_seconds, self.cfg.cooldown_seconds if record.get("cooldown") else 0)
+            if gate.observe({worker.terminal: status}, now):
+                due.append((gate, worker, record))
+        if due:
+            # Observe every assignment on every poll, even if another worker needs a reminder.
+            gate, worker, record = min(due, key=lambda entry: entry[0].since)
             gate.reset()
-            return self.send_assignment_reminder(worker, record, reason, send)
+            # Persist pacing before sending. After a timeout or restart, recheck the
+            # live assignment and a full quiet interval before another direct attempt.
+            record["cooldown"] = True
+            return self.send_assignment_reminder(worker, send)
 
-    def send_assignment_reminder(self, worker, record, reason, send):
-        ident = worker.assignment
-        label = f"{ident} ({worker.item})"
-        previous = record.copy()
-        if reason:
-            record["alert"] = reason
-            body = (f"Assignment {label} on {worker.terminal} needs recovery because {reason}. "
-                    "Check delivery and the last checkpoint. Confirm ownership before "
-                    "resuming or reassigning. Continue independent work.")
-            kind, subject = "TEAM_SERVER_WORKER_RECOVERY", "Recover stalled assignment"
-            delivery = {"statuses": NOTIFIABLE_STATES, "assignment": worker}
-        else:
-            if worker.started:
-                action = "Continue from your current context."
-            elif worker.ack_required:
-                action = "Run the original job ack command now to acknowledge receipt. Continue from the supplied handoff."
-            else:
-                action = "Follow the original assignment notice."
-            body = (f"{action} Review the goal and remaining tasks for {label}. No report is recorded. "
-                    "Finish all authorized work, then use the original job report command once for READY, "
-                    "DESIGN QUESTION or BLOCKED. Never use hc send.")
-            kind, subject = "TEAM_SERVER_WORKER_RECONCILE", "Resume open assignment"
-            delivery = {"worker": worker}
-            record["attempts"] += 1
-            # A crash after delivery must lead to inspection, never a blind resend.
-            record["uncertain"] = True
+    def send_assignment_reminder(self, worker, send):
+        body = "Recall your assignment target and your to-do list from memory. Continue your work."
         number = self.state.get("assignment_reminders", 0) + 1
         self.state["assignment_reminders"] = number
         self.save()
-        try:
-            result = self.send_reminder(send, kind, subject, number, body, channel=".assignment", **delivery)
-        except DeliveryNotAttempted:
-            record.clear()
-            record.update(previous)
-            if not reason:
-                record["rejected"] = True
-            self.save()
-            raise
-        if not reason:
-            record.pop("uncertain", None)
-            record["last_direct_wall"] = time.time()
-            record["cooldown"] = True
-            self.save()
-        return result
-
-    def notify_worker_errors(self, snapshot, send):
-        alerted = self.state["worker_error_alerted"]
-        still_alerted = [ident for ident in alerted if snapshot.get(ident) in {"error", "missing", None}]
-        if still_alerted != alerted:
-            self.state["worker_error_alerted"] = still_alerted
-            self.save()
-        failed = sorted(ident for ident, state in snapshot.items()
-                        if state == "error" and ident != self.cfg.orchestrator and ident not in still_alerted)
-        if not failed or snapshot.get(self.cfg.orchestrator) not in NOTIFIABLE_STATES | {"changed"}:
-            return
-
-        reads = "\n".join(f"- hc read --lines 100 {ident}" for ident in failed)
-        body = (f"The watchdog observed error status for {', '.join(failed)}. Inspect the affected "
-                f"terminals to diagnose the failure.\n\n{reads}\n\n"
-                f"Keep their assignments pending in {self.cfg.plan}. Use the output and job plan to "
-                "recover the assigned worker from its last checkpoint or follow the agreed reassignment "
-                "and blocker process.")
-        number = self.state["worker_error_reminders"] + 1
-        # Persist the attempted notification before delivery to avoid duplicates after an uncertain send.
-        self.state.update(worker_error_alerted=still_alerted + failed, worker_error_reminders=number)
-        self.save()
-        try:
-            return self.send_reminder(send, "WATCHDOG_WORKER_ERROR", "Recover failed workers", number, body,
-                                      channel=".worker-error", statuses=NOTIFIABLE_STATES)
-        except DeliveryNotAttempted:
-            self.state.update(worker_error_alerted=still_alerted, worker_error_reminders=number - 1)
-            self.save()
-            raise
+        return self.send_reminder(send, "TEAM_SERVER_WORKER_RECONCILE", "Resume open assignment",
+                                  number, body, channel=".assignment", worker=worker, statuses=STOPPED_WORKER_STATES)
 
     def remind_working(self, send):
         number = self.state["working_reminders"] + 1
@@ -972,24 +875,26 @@ class Engine:
             if not run or run != self.state.get("queue_run"):
                 raise DeliveryNotAttempted("Queue execution stopped or changed")
 
-    def send_reminder(self, send, kind, subject, number, body, *, channel="", assignment=None, **delivery):
+    def send_reminder(self, send, kind, subject, number, body, *, channel="", **delivery):
         role = "watchdog"
         if self.state.get("terminal"):
             role = "team-server"
             kind = kind.replace("WATCHDOG_", "TEAM_SERVER_")
             body = body.replace("The watchdog", "The Team Server")
         worker = delivery.get("worker")
-        recipient = (f"{worker.name} | {worker.terminal} | coder" if worker else
+        recipient = (f"{worker.name} | {worker.terminal} | {worker.role}" if worker else
                      f"{self.cfg.orchestrator} | {self.cfg.orchestrator} | orchestrator")
+        job_item = f"{self.cfg.run_id}/{worker.item}" if worker else self.cfg.run_id
+        assignment = f"In response to: {worker.assignment}\n" if worker else ""
         message_id = f"{self.cfg.run_id}.{role}{channel}.{number}"
         message = (f"Type: {kind}\nSubject: {subject}\n"
-                   f"Job/item: {self.cfg.run_id}\nMessage ID: {message_id}\n"
+                   f"Job/item: {job_item}\nMessage ID: {message_id}\n{assignment}"
                    f"From: {role}-{self.cfg.run_id} | {os.environ.get('HC_TERMINAL_ID', role)} | {role}\n"
                    f"To: {recipient}\n\n{body}")
         summary = f"{subject} to {recipient} (#{number})"
         if self.job_file:
             # Herdr checks the live route first. A stop can arrive during those calls.
-            delivery["before_send"] = lambda: self.confirm_steering(assignment or worker)
+            delivery["before_send"] = lambda: self.confirm_steering(worker)
         else:
             self.confirm_steering()
         emit("Sending", summary)
@@ -1069,7 +974,7 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
         if engine.state["outcome"] == "monitoring":
             now = time.monotonic()
             # A persistent dashboard can wait days for its first task. Limit only
-            # an active monitoring period, never time spent in standby or blocked.
+            # an active monitoring period without open worker assignments.
             if started is not None and now - started >= cfg.max_runtime_seconds:
                 engine.state["outcome"] = "expired"
                 engine.save()
@@ -1082,7 +987,7 @@ def serve(cfg, self_id, stop, *, persistent, job_file=None):
                         last_snapshot = snapshot
                     statuses = {ident: agent.status for ident, agent in snapshot.items()}
                     steering = queue_hint(job_file, snapshot)
-                    if steering.mode != "enabled":
+                    if steering.mode != "enabled" or steering.workers:
                         started = None
                     elif started is None or steering.run != engine.state.get("queue_run"):
                         started = time.monotonic()

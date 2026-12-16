@@ -69,4 +69,4 @@ A report ends a worker's turn. Keep the coding session and worktree available th
 
 When the role's final handoff is verified and the session is idle, done, or exited, reconcile the assignment and run `job release <slot>`. For a terminal launched by this job, run `hc kill <terminal>` if it is live, then `hc rm <terminal>` once it has exited. A pre-existing terminal returns to its owner after release.
 
-Once the worker has left its managed checkout, [remove that worktree](job-schema.md#task-directory-and-worktrees). If a worker exits early, keep it on the Team Server roster while reconciling its assignment and verifying the last checkpoint. Resume the same worker if possible. Otherwise record why and follow the plan's reassignment process using the checkpoint, prior reports, and outstanding findings.
+Once the worker has left its managed checkout, [remove that worktree](job-schema.md#task-directory-and-worktrees). Keep workers with open assignments on the roster. Leave recovery to the Team Server. A stopped turn or unreachable terminal alone never calls for leader intervention.

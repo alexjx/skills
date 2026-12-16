@@ -379,7 +379,7 @@ class FileTests(unittest.TestCase):
         working, reconcile = (call.args[0] for call in send.call_args_list)
         self.assertIn("WATCHDOG_ORCHESTRATOR_WORKING", working)
         self.assertIn("WATCHDOG_RECONCILE", reconcile)
-        self.assertIn("Exited workers: t2", reconcile)
+        self.assertNotIn("t2", reconcile)
         self.assertEqual(engine.state["outcome"], "monitoring")
 
     def test_working_steer_retries_a_definite_rejection(self):
@@ -650,6 +650,27 @@ class FileTests(unittest.TestCase):
             w.serve(cfg, "t9", stop, persistent=True)
         send.assert_not_called()
 
+    def test_monitoring_does_not_expire_while_an_assignment_remains_open(self):
+        stop = w.threading.Event()
+        cfg = w.dataclasses.replace(self.config, idle_seconds=10, max_runtime_seconds=20)
+        worker = w.OpenAssignment("id", "item", "check", "t3", self.root, "reviewer", True)
+        clock = iter([0, 30, 90])
+        now = next(clock)
+
+        def advance(_):
+            nonlocal now
+            self.assertEqual(w.load_state(cfg)["outcome"], "monitoring")
+            now = next(clock, None)
+            if now is None:
+                stop.set()
+
+        with patch.object(w.time, "monotonic", side_effect=lambda: now), \
+                patch.object(w.HC, "snapshot", return_value={"t1": w.AgentObservation("idle")}) as snapshot, \
+                patch.object(w, "queue_hint", return_value=w.Steering(run="one", workers=(worker,))), \
+                patch.object(stop, "wait", side_effect=advance):
+            w.serve(cfg, "t9", stop, persistent=True, job_file=self.root / "job.json")
+        self.assertEqual(snapshot.call_count, 3)
+
     def test_server_pauses_resumes_and_retains_dashboard_after_completion(self):
         cfg = self.config
         stop = w.threading.Event()
@@ -725,14 +746,13 @@ class FileTests(unittest.TestCase):
         snapshot.assert_called_once()
         self.assertEqual(w.load_state(self.config)["outcome"], "stopped")
 
-    def test_persistent_server_sends_team_server_notice(self):
-        engine = w.Engine(self.config)
-        engine.state.update(terminal="t9", ready=True)
-        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
-            engine.step({"t1": "idle", "t2": "error"}, 0, send)
-            message = send.call_args.args[0]
-            self.assertIn("Type: TEAM_SERVER_WORKER_ERROR", message)
-            self.assertIn("The Team Server observed", message)
+    def test_worker_errors_never_alert_the_lead_without_an_assignment_ledger(self):
+        for terminal in (None, "t9"):
+            for lead in ("idle", "done", "working"):
+                with self.subTest(terminal=terminal, lead=lead):
+                    engine = w.Engine(self.config, terminal)
+                    for now in range(0, 101, 10):
+                        engine.step({"t1": lead, "t2": "error"}, now, lambda *a, **kw: self.fail(a))
 
     def test_shutdown_marks_stopped_not_complete(self):
         stop = w.threading.Event()
@@ -773,7 +793,7 @@ class FileTests(unittest.TestCase):
                 client.snapshot("t9")
 
 
-    def test_mixed_done_idle_reminder_lists_all_observed_workers(self):
+    def test_lead_reminder_omits_worker_recovery(self):
         engine = w.Engine(self.config)
         sent = []
         def send(message):
@@ -786,8 +806,9 @@ class FileTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         body = sent[0].split("\n\n", 1)[1]
         self.assertTrue(body.startswith(steering.hint))
-        self.assertIn("Workers: t2, t3.", body)
-        self.assertIn("Reconcile reports and checkpoints", body)
+        self.assertNotIn("t2", body)
+        self.assertNotIn("checkpoints", body)
+        self.assertIn("Reconcile recorded reports", body)
         self.assertIn("Verify the result before recording completion", body)
         self.assertNotIn(str(self.config.plan), body)
 
@@ -859,54 +880,6 @@ class FileTests(unittest.TestCase):
         self.assertFalse(engine.state["pending"])
         self.assertEqual(engine.state["outcome"], "monitoring")
         self.assertEqual(engine.step(idle, 80, lambda _: self.fail()), "monitoring")
-
-    def test_worker_error_notifies_done_orchestrator_immediately(self):
-        engine = w.Engine(self.config)
-        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
-            engine.step({"t1": "done", "t2": "working"}, 0, send)
-            send.assert_not_called()
-            engine.step({"t1": "done", "t2": "error"}, 10, send)
-            send.assert_called_once()
-        message = send.call_args.args[0]
-        self.assertIn("WATCHDOG_WORKER_ERROR", message)
-        self.assertIn("hc read --lines 100 t2", message)
-
-    def test_worker_errors_notify_working_orchestrator_and_rearm_after_recovery(self):
-        engine = w.Engine(self.config)
-        errors = {"t1": "working", "t2": "error", "t3": "error"}
-        with patch.object(w.HC, "send", return_value={"turn": 1}) as send:
-            engine.step(errors, 0, send)
-            w.Engine(self.config).step(errors, 10, send)
-            send.assert_called_once()
-            self.assertEqual(send.call_args.kwargs, {"statuses": w.NOTIFIABLE_STATES})
-            self.assertIn("hc read --lines 100 t3", send.call_args.args[0])
-            engine.step({**errors, "t2": "working"}, 20, send)
-            engine.step(errors, 30, send)
-            self.assertEqual(send.call_count, 2)
-            self.assertIn("hc read --lines 100 t2", send.call_args.args[0])
-            self.assertNotIn("hc read --lines 100 t3", send.call_args.args[0])
-
-    def test_worker_error_defers_until_recipient_can_receive_and_retries_preflight_failure(self):
-        engine = w.Engine(self.config)
-        with patch.object(w.HC, "send", side_effect=[w.DeliveryNotAttempted("status changed"), {"turn": 1}]) as send:
-            engine.step({"t1": "blocked", "t2": "error"}, 0, send)
-            send.assert_not_called()
-            with self.assertRaises(w.DeliveryNotAttempted):
-                engine.step({"t1": "idle", "t2": "error"}, 10, send)
-            engine.step({"t1": "idle", "t2": "error"}, 20, send)
-            self.assertEqual(send.call_count, 2)
-            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
-
-    def test_uncertain_worker_error_delivery_is_not_repeated(self):
-        engine = w.Engine(self.config)
-        errors = {"t1": "idle", "t2": "error"}
-        with patch.object(w.HC, "send", side_effect=TimeoutError("uncertain delivery")) as send:
-            with self.assertRaises(TimeoutError):
-                engine.step(errors, 0, send)
-            w.Engine(self.config).step(errors, 10, send)
-            send.assert_called_once()
-
-
 
 if __name__ == "__main__":
     unittest.main()

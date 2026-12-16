@@ -215,7 +215,7 @@ def run():
     delivered = received.read_bytes()[working_start:]
     assert delivered.count(working_notice) == 1, delivered
     assert idle_notice in delivered, "Watchdog must reconcile after the orchestrator yields and the worker exits"
-    assert f"Exited workers: {agents[1]}.".encode() in delivered, delivered
+    assert b"Exited workers:" not in delivered, delivered
     assert hc("get", working_watcher)["state"] == "live", "Idle steer must keep the watchdog running"
     working_state = json.loads(Path(working_cfg["state"]).read_text())
     assert working_state["outcome"] == "monitoring" and working_state["reminders"] == 1, working_state

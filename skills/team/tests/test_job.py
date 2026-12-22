@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from team_job import Job, execute, init, state_path
+from team_job import Job, execute, init, parser, state_path
 from team_protocol import parse_message
 from team_server import AgentObservation, read_decision, write_decision
 
@@ -54,10 +54,10 @@ Prime the cache, update and read the new value. Delete and expect a miss.
         with patch("team_job.discover_core", return_value="test-core"), patch("team_job.Runtime", return_value=self.runtime):
             init(args, self.path)
         self.manifest = json.loads(self.path.read_text())
-        if not self.legacy and self.version == 4:
-            self.manifest["version"] = 4
+        if not self.legacy and self.version < 6:
+            self.manifest["version"] = self.version
             ledger = state_path(self.path)
-            ledger.write_text(json.dumps({**json.loads(ledger.read_text()), "version": 4}))
+            ledger.write_text(json.dumps({**json.loads(ledger.read_text()), "version": self.version}))
         self.manifest.update(designer="designer", reviewer="lead")
         self.manifest["slots"].update({
             "designer": {"role": "designer", "workspace": str(self.project)},
@@ -79,12 +79,22 @@ Prime the cache, update and read the new value. Delete and expect a miss.
             implementation.pop("role")
             implementation.pop("depends_on")
             self.manifest["outcomes"]["implement"] = dict(implementation, design="design", worker="coder")
+        if self.version == 6:
+            self.manifest.pop("designer")
+            self.manifest.pop("reviewer")
+            self.manifest["slots"].pop("designer")
+            self.contract = self.project / "contract.md"
+            self.contract.write_text("Evict after commit.")
+            self.manifest["contracts"] = {"architecture": dict(artifact=str(self.contract), baseline="abc")}
+            self.manifest["items"]["design"]["depends_on"] = ["architecture"]
+            self.manifest["outcomes"]["implement"]["tickets"] = ["cache-42"]
         job = self.load()
         job.start()
         job.set_queue_running(True)
-        job.bind("designer", "t2")
-        job.bind("coder", "t3")
-        for worker in ("designer", "coder"):
+        for worker, terminal_id in (("designer", "t2"), ("coder", "t3")):
+            if worker not in self.manifest["slots"]:
+                continue
+            job.bind(worker, terminal_id)
             job.mark_context(worker, None, "Fresh prompt verified")
 
     def load(self):
@@ -395,6 +405,41 @@ class JobTests(JobFixture):
         self.assertIn(b"- [x] Sample", self.plan.read_bytes())
         self.assertEqual(self.plan.stat().st_mode & 0o777, 0o644)
         self.assertTrue(state_path(self.path).exists())
+
+
+class DesignPreviewTests(JobFixture):
+    def test_design_reading_stays_with_designer(self):
+        skill = self.project / "SKILL.md"
+        skill.write_text("Evaluate alternatives for cache ownership.")
+        self.manifest["items"]["design"]["skills"] = [str(skill)]
+        job = self.load()
+        design = self.verify(job, "design", "designer", str(self.blueprint))
+        self.assertIn(skill.read_text(), job.assignments[design]["text"])
+        coding = job.dispatch("implement", "coder")["message_id"]
+        brief = job.assignments[coding]["text"]
+        self.assertIn(self.blueprint.read_text().strip(), brief)
+        self.assertNotIn(skill.read_text(), brief)
+
+    def test_preview_matches_verified_slice_without_unlocking_work(self):
+        self.manifest["outcomes"]["implement"]["sections"] = ["Storage"]
+        self.blueprint.write_text("Approved behavior\n" + self.blueprint.read_text() + "## Other\nUnrelated\n")
+        job = self.load()
+        args = parser().parse_args(["--job-file", str(self.path), "design", "preview", "implement",
+                                    "--artifact", str(self.blueprint)])
+        before = state_path(self.path).read_bytes()
+        preview = execute(job, args)
+        self.assertEqual(state_path(self.path).read_bytes(), before)
+        self.assertEqual(preview["brief"], job.design_briefs("design")["implement"])
+        self.assertEqual(preview["blueprint"]["text"], self.blueprint.read_text().split("## Other")[0])
+        self.verify(job, "design", "designer", str(self.blueprint))
+        self.assertEqual([preview["blueprint"]], job.blueprints("implement"))
+
+    def test_preview_rejects_incomplete_slice(self):
+        self.manifest["outcomes"]["implement"]["sections"] = ["Shared"]
+        job = self.load()
+        with self.assertRaisesRegex(ValueError, "implement: .*Verification"):
+            job.preview_design("implement", str(self.blueprint))
+        self.assertNotIn("design", job.verified)
 
 
 class OutcomeTests(JobFixture):

@@ -301,7 +301,12 @@ def run_job_cli(*, combined=False):
 
     job("init", "--id", "cli-job", "--project", str(folder), "--plan", str(plan), "--orchestrator", "lead", "--terminal", lead)
     spec = json.loads(manifest.read_text())
-    assert spec["version"] == 5
+    assert spec["version"] == 6
+    if not combined:
+        # Existing v5 jobs with dedicated terminals still resume.
+        state = manifest.with_suffix(".state.json")
+        state.write_text(json.dumps(dict(json.loads(state.read_text()), version=5)))
+        spec["version"] = 5
     if combined:
         config = Path(spec["server_config"])
         config.write_text(json.dumps(dict(json.loads(config.read_text()), poll_seconds=0.5, idle_seconds=3,
@@ -335,6 +340,11 @@ def run_job_cli(*, combined=False):
     spec["outcomes"]["implement"] = {"design": "design", "worker": "coder", "context": "Use the verified blueprint",
                                      "action": "Implement the blueprint", "done_when": "The checks pass"}
     if combined:
+        contract = folder / "contract.md"
+        contract.write_text("The CLI accepts positive limits.")
+        spec["contracts"] = {"architecture": dict(artifact=str(contract), baseline="base")}
+        spec["items"]["design"]["depends_on"] = ["architecture"]
+        spec["outcomes"]["implement"]["tickets"] = ["cli-1"]
         spec["outcomes"]["implement"].pop("worker")
         spec["outcomes"]["implement"]["write_scope"] = ["src", "tests"]
     manifest.write_text(json.dumps(spec))
@@ -342,7 +352,7 @@ def run_job_cli(*, combined=False):
     assert guides == (["designer.md", "reviewer.md"] if combined else [])
     job("scaffold")
     job("scaffold")
-    assert plan.read_text().count("<!-- hc:item ") == 4
+    assert plan.read_text().count("<!-- hc:item ") == (5 if combined else 4)
     def wait_server(state):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -385,6 +395,13 @@ def run_job_cli(*, combined=False):
                                "watchdog", "start"], caller=lead))["terminal"] == watcher
     assert job("server", "stop")["state"] == "stopped"
     assert job("server", "start")["ready"]
+    if combined:
+        packet = job("design", "inspect", "architecture")
+        assessment = folder / "assessment.json"
+        assessment.write_text(json.dumps(dict(reviewer="synthetic-session", revision=packet["revision"],
+                                              findings="Checked CLI validation", verdict="approve")))
+        job("design", "approve", "architecture", "--assessment", str(assessment),
+            "--evidence", "Positive limits cover the agreed behavior")
     job("stage-block", "design", "--evidence", "Missing external contract",
         "--prerequisites", "Only the customer owns the missing contract")
     job("block", "--evidence", "Supply the contract", "--prerequisites", "Checked project inputs",
@@ -542,7 +559,7 @@ Check that --limit 0 exits with status 2.
     if not combined:
         expected.add("design")
     assert set(job("sync-checklist")["updated"]) == expected
-    assert plan.read_text().count("- [x]") == 4
+    assert plan.read_text().count("- [x]") == (5 if combined else 4)
     assert job("queue", "check")["state"] == "finished"
     for role in workers:
         wait_state(workers[role], "idle")

@@ -18,7 +18,8 @@ import uuid
 import team_efficiency
 import team_queue
 import team_worktree
-from team_job_spec import BLUEPRINT_VERSION, DIRECT_REVIEW_VERSION, OUTCOME_VERSION, JobSpec, absolute_path, nonempty, token
+from team_job_spec import (BLUEPRINT_VERSION, CONTRACT_VERSION, DIRECT_REVIEW_VERSION, OUTCOME_VERSION,
+                           JobSpec, absolute_path, nonempty, object_fields, token, unique_object)
 from team_protocol import (Endpoint, guide_paths, load_guides, parse_message, read_guide, render_assignment,
                          render_report, report_status, scoped_blueprint, validate_blueprint, validate_coder_reply)
 from team_runtime import Runtime, discover_core
@@ -105,13 +106,13 @@ def init(args, job_file):
     if not args.watchdog_config:
         atomic_json(config_path, raw_config)
     atomic_json(job_file, {
-        "version": DIRECT_REVIEW_VERSION,
+        "version": CONTRACT_VERSION,
         "job_id": ident, "project": str(project), "plan": str(plan), "server_config": str(config_path),
         "orchestrator": orchestrator, "slots": {orchestrator: {"role": "orchestrator", "workspace": str(workspace)}},
         "items": {}, "outcomes": {},
     })
     atomic_json(state_path(job_file), {
-        "version": DIRECT_REVIEW_VERSION,
+        "version": CONTRACT_VERSION,
         "job_id": ident, "terminals": {orchestrator: args.terminal}, "contexts": {},
         "assignments": {}, "verified": {}, "blocked": {}, "created_at": time.time_ns() // 1_000_000,
     })
@@ -461,7 +462,9 @@ class Job:
     def brief(self, name):
         item = self.spec.items[name]
         worker = self.spec.outcomes[name].worker
-        return {**({"worker": worker} if worker else {}), "scope": self.spec.outcomes[name].write_scope,
+        tickets = self.spec.outcomes[name].tickets
+        return {**({"tickets": tickets} if tickets else {}),
+                **({"worker": worker} if worker else {}), "scope": self.spec.outcomes[name].write_scope,
                 "context": item.context, "action": item.action, "done_when": item.done_when,
                 "inputs": list(map(str, item.inputs)), "skills": list(map(str, item.skills)),
                 "sections": self.spec.outcomes[name].sections}
@@ -510,6 +513,8 @@ class Job:
                 dependencies[dep] = f"{artifact}\n{proof}"
         shared = item.context
         name, outcome = self.outcome_for(item_id)
+        if item.role == "coder" and outcome and outcome.tickets:
+            shared += "\nTickets: " + ", ".join(outcome.tickets)
         if item.role == "designer" and (briefs := self.design_briefs(item_id)):
             shared += "\nOutcome briefs: " + json.dumps(briefs, ensure_ascii=False)
         updates = ""
@@ -794,11 +799,49 @@ class Job:
                     raise ValueError(f"Blueprint for {name}: {exc}") from exc
         return guide
 
+    def inspect_contract(self, name):
+        if name not in self.spec.contracts:
+            raise ValueError(f"Unknown contract review {name}")
+        item = self.spec.items[name]
+        if reason := self.suspended(name) or self.local_wait(item):
+            raise ValueError(reason)
+        upstream = {dep: self.verified[dep]["artifact"] for dep in item.depends_on}
+        snapshot = read_guide(item.inputs[0])
+        revision = content_revision([name, item.context, upstream, snapshot])
+        return {"contract": name, "baseline": item.context, "upstream": upstream,
+                "snapshot": snapshot, "revision": revision}
+
+    def approve_contract(self, name, path, evidence):
+        packet = self.inspect_contract(name)
+        assessment = object_fields(json.loads(path.read_text(), object_pairs_hook=unique_object),
+                                   "independent assessment", required={"reviewer", "revision", "verdict", "findings"})
+        reviewer = nonempty(assessment["reviewer"], "reviewer session").strip()
+        prior = {record["resolution"]["assessment"]["reviewer"] for record in self.assignments.values()
+                 if "assessment" in record.get("resolution", {})}
+        if reviewer in self.spec.slots or reviewer in self.terminals.values() or reviewer in prior:
+            raise ValueError("Use a fresh independent review session outside the team roster")
+        assessment["reviewer"] = reviewer
+        if assessment["revision"] != packet["revision"]:
+            raise ValueError("Assessment does not match the current contract revision")
+        nonempty(assessment["findings"], "assessment findings")
+        if assessment["verdict"] != "approve":
+            raise ValueError("Resolve findings and obtain an approving independent assessment")
+        return self.record_local(name, packet["revision"], evidence, "reviewer",
+                                 contract=packet, assessment=assessment)
+
+    def preview_design(self, name, artifact):
+        outcome = self.spec.outcomes[name]
+        guide = self.read_blueprint(outcome.design, artifact)
+        return {"outcome": name, "design": outcome.design, "brief": self.brief(name),
+                "blueprint": scoped_blueprint(guide, outcome.sections)}
+
     def record_blueprint(self, item_id, artifact, evidence):
         return self.record_local(item_id, artifact, evidence, "designer")
 
-    def record_local(self, item_id, artifact, evidence, role):
+    def record_local(self, item_id, artifact, evidence, role, *, contract=None, assessment=None):
         self.require_orchestrator_guides()
+        if item_id in self.spec.contracts and assessment is None:
+            raise ValueError("Use design approve with an independent assessment for shared contracts")
         item = self.spec.items[item_id]
         if reason := self.suspended(item_id):
             raise ValueError(reason)
@@ -823,6 +866,9 @@ class Job:
             artifact = record["blueprint"]["path"]
         resolution = {"decision": "verified", "evidence": nonempty(evidence, "verification evidence"),
                       "artifact": artifact, "progress": True}
+        if contract is not None:
+            record["contract"] = contract
+            resolution["assessment"] = assessment
         self.assignments[ident] = {**record, **self.approval_snapshot(item_id), "resolution": resolution, "resolved_at": time.time_ns() // 1_000_000}
         self.verified[item_id] = {**resolution, "assignment": ident}
         self.save()
@@ -853,7 +899,8 @@ class Job:
 
     def suspended(self, item_id):
         for design, revision in self.state.get("revisions", {}).items():
-            if item_id in revision["affected"]:
+            # Include dependents added since suspension as well as the original checkpoints.
+            if item_id in revision["affected"] or item_id in self.affected(design):
                 return f"Design {design} suspended: {revision['reason']}"
         return None
 
@@ -861,7 +908,8 @@ class Job:
         """Persist the dispatch/acceptance barrier before contacting any worker."""
         from team_workers import interrupt
         self.require_orchestrator_guides()
-        if read_decision(self.spec.config) or self.spec.items[design].role != "designer":
+        if read_decision(self.spec.config) or (design not in self.spec.contracts
+                                               and self.spec.items[design].role != "designer"):
             raise ValueError("Select a design in an open job")
         affected = self.affected(design)
         revision = {"reason": nonempty(reason, "revision reason"), "affected": sorted(affected),
@@ -1120,8 +1168,8 @@ class Job:
         if status["deferred"]:
             result["deferred"] = len(status["deferred"])
         if queue["running"] and not compact["decision"]:
-            if status["local"]:
-                result["local"] = status["local"][0]
+            if stage := team_queue.next_local(self, status["local"], status["active"]):
+                result["local"] = stage
             # One priority-ordered option per free slot. Dispatch rechecks concurrency and ownership.
             choices = {}
             for item, workers in status["ready"].items():
@@ -1147,6 +1195,8 @@ class Job:
                   "verified": self.verified.get(ident), "blocked": self.blocked.get(ident)}
         if ident in self.blocked:
             result["block_check"] = self.state.get("block_checks", {}).get(ident)
+        if ident in self.spec.contracts and ident in self.verified:
+            result["contract"] = team_queue.saved_assignment(self, ident)["contract"]
         if item.role == "designer" and (briefs := self.design_briefs(ident)):
             result["briefs"] = briefs
         if outcome:
@@ -1238,7 +1288,17 @@ def parser():
     import team_workers
     team_queue.register(commands)
     team_workers.register(commands)
-    revise = commands.add_parser("design").add_subparsers(dest="action", required=True).add_parser("revise")
+    design = commands.add_parser("design").add_subparsers(dest="action", required=True)
+    inspect = design.add_parser("inspect", help="Read a proposed shared contract and its revision")
+    inspect.add_argument("contract")
+    approve = design.add_parser("approve", help="Record independent design assessment and lead approval")
+    approve.add_argument("contract")
+    approve.add_argument("--assessment", type=Path, required=True)
+    approve.add_argument("--evidence", required=True)
+    preview = design.add_parser("preview", help="Validate a draft and inspect one outcome's brief and blueprint")
+    preview.add_argument("outcome")
+    preview.add_argument("--artifact", required=True)
+    revise = design.add_parser("revise")
     revise.add_argument("design")
     revise.add_argument("--reason", required=True)
     mode = revise.add_mutually_exclusive_group()
@@ -1354,6 +1414,12 @@ def execute(job, args):
             import team_workers
             return team_workers.execute(job, args)
         case "design":
+            if args.action == "inspect":
+                return job.inspect_contract(args.contract)
+            if args.action == "approve":
+                return job.approve_contract(args.contract, args.assessment, args.evidence)
+            if args.action == "preview":
+                return job.preview_design(args.outcome, args.artifact)
             return job.revise_design(args.design, args.reason, drain=args.drain)
         case "lint":
             return job.lint()

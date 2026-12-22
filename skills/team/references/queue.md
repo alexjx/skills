@@ -19,12 +19,13 @@ If only deferred work and its dependents remain, run `job queue stop`. A user po
 
 ## Add a task
 
-Start with a verified blueprint. Save one JSON brief per task in the job's artifacts directory. The `design` field names the verified design stage. The script checks the selected sections against its saved snapshot, including the shared section. Omit `sections` to use the entire blueprint.
+Start with a verified blueprint under an approved contract. Keep the ticket references on every addition or update in version 6. Omit `tickets` on older jobs. Save one JSON brief per task in the job's artifacts directory. The `design` field names the verified design stage. The script checks the selected sections against its saved snapshot, including the shared section. Omit `sections` to use the entire blueprint.
 
 ```json
 {
   "id": "cache-eviction",
   "design": "cache-design",
+  "tickets": ["CACHE-17", "CACHE-18"],
   "sections": ["Storage"],
   "write_scope": ["src/cache", "tests/cache"],
   "context": "Cached reads survive successful writes.",

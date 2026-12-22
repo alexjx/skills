@@ -1,12 +1,11 @@
 # Change the worker pool
 
-Run `job templates` to discover this machine's Herdr templates. Each entry shows its description and the roles authorized by this job. An empty roles list means the template is unavailable for this job. Use the user's provider and model choices to set the manifest's `templates` at setup. The keys are roles and the values are approved Herdr template names. For example, if the user approves two coding clients and one review client, the manifest could include
+Run `job templates` to discover this machine's Herdr templates. Each entry shows its description and the roles authorized by this job. An empty roles list means the template is unavailable for this job. Use the user's provider and model choices to set the manifest's `templates` at setup. The keys are roles and the values are approved Herdr template names. For example, if the user approves two coding clients, the manifest could include
 
 ```json
 {
   "templates": {
-    "coder": ["local-coder", "hosted-coder"],
-    "reviewer": ["review-agent"]
+    "coder": ["local-coder", "hosted-coder"]
   }
 }
 ```
@@ -22,7 +21,7 @@ job worker add coder-3 --template local-coder
 job worker show coder-3
 ```
 
-Add defaults to the coder role and creates a managed Git worktree at HEAD. To use an existing workspace, pass `--workspace /absolute/project/checkout`. Use `--role designer` or `--role reviewer` for other roles and supply `--write-scope` where a role needs it. Adding a slot preserves existing role designations. For a designated designer or reviewer, replace the existing worker in place when switching providers.
+Add defaults to the coder role and creates a managed Git worktree at HEAD. To use an existing workspace, pass `--workspace /absolute/project/checkout`. Only in legacy jobs, use `--role designer` or `--role reviewer` for other roles and supply `--write-scope` where a role needs it. Adding a slot preserves existing role designations. For a designated designer or reviewer, replace the existing worker in place when switching providers.
 
 The CLI records the slot before preparing the checkout and starting the terminal. If interrupted, inspect `job worker show <slot>` and `job status --full`. If worktree creation failed, reconcile the checkout before retrying `job worktree create <slot>`. If the slot exists with a ready workspace and no binding, retry `job launch <slot>`. The same launch can recover its matching live terminal. Verify [session context](assignments.md#worker-context-isolation) before dispatch. A recovered terminal may retain prior work.
 

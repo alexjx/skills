@@ -46,6 +46,9 @@ def assignment_state(record):
 
 
 def waiting_for(job, name, outcome):
+    for dep in job.spec.items[outcome.design].depends_on:
+        if dep in job.spec.contracts and dep not in job.verified:
+            return f"Awaiting independent contract approval {dep}"
     if "blueprint" not in saved_assignment(job, outcome.design):
         return f"Awaiting verified blueprint {outcome.design}"
     if (approval := outcome.stages.get("brief_approval")) and approval not in job.verified:
@@ -60,23 +63,39 @@ def waiting_for(job, name, outcome):
     return None
 
 
+def next_local(job, ready, active):
+    """During execution, surface review and integration before preparing another batch."""
+    preparation = None
+    for ident in ready:
+        if not job.spec.contracts or (ident not in job.spec.contracts and job.spec.items[ident].role != "designer"):
+            return ident
+        if not active and preparation is None:
+            preparation = ident
+    return preparation
+
+
 def stage_action(job, snapshot):
     """Find one actionable non-coding stage without polling Herdr."""
     active = job.active()
     assigned = {record["item"] for record in active}
+    local = []
     for ident, item in job.spec.items.items():
         if (item.role == "coder" or ident in assigned or ident in job.verified or ident in job.blocked
                 or job.suspended(ident) or deferred_reason(job, ident)):
             continue
         if job.spec.local(item):
             if not job.local_wait(item):
-                return f"Complete local stage {ident}."
+                if not job.spec.contracts:
+                    return f"Complete local stage {ident}."
+                local.append(ident)
             continue
         for worker, slot in job.spec.slots.items():
             observation = snapshot.get(job.terminals.get(worker))
             if (slot.role == item.role and observation and observation.status in QUIET_STATES
                     and not job.eligibility(ident, worker, active=active)):
                 return f"Dispatch {ident} to {worker}."
+    if stage := next_local(job, local, active):
+        return f"Complete local stage {stage}."
     return ""
 
 

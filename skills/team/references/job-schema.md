@@ -16,7 +16,7 @@ Create the Markdown plan in the project. Keep job files outside worker write sco
 job init --id job-42 --project /project --plan /project/.agents/plans/job-42.md --orchestrator lead --terminal t58
 ```
 
-At setup, declare role owners, approved [templates](workers.md), designs and initial implementation briefs in the manifest. Run `job start`, then `job scaffold` to append missing stage checklist links and `job lint` to validate. Use `job start --retained` in the same leader session to skip unchanged guides. Use plain `job start` after context loss or a session change. Use the [queue commands](queue.md) for subsequent tasks backed by verified blueprints. Preserve user acceptance checks as separate plan rows.
+Complete [planning](design.md) first. Declare the approved coder templates, shared contracts, designs and outcome briefs in the manifest. Run `job start`, `job scaffold` to append missing stage checklist links and `job lint` to validate. Use `job start --retained` in the same lead session to skip unchanged guides. Use plain `job start` after context loss or a session change. Use [queue commands](queue.md) for subsequent tasks backed by verified blueprints. Preserve user acceptance checks as separate plan rows.
 
 ## Task directory and worktrees
 
@@ -34,37 +34,31 @@ After verified integration and worker release, run `job worktree remove coder-1`
 
 ## Manifest
 
-Merge these fields into the generated version 5 manifest. Preserve job identity, paths and the orchestrator slot. This example gives the lead design duties and a separate reviewer candidate review and integration.
+Merge these fields into the generated version 6 manifest. Preserve job identity, paths and the orchestrator slot. The technical lead automatically owns both design and review. Only coding workers need Herdr slots.
 
 ```json
 {
-  "designer": "lead",
-  "reviewer": "check",
   "max_parallel": 2,
-  "templates": {
-    "coder": ["local-coder", "hosted-coder"],
-    "reviewer": ["review-agent"]
-  },
-  "slots": {
-    "lead": {"role": "orchestrator", "workspace": "/project"},
-    "check": {
-      "role": "reviewer", "workspace": "/project/.agents/tasks/job-42/worktrees/check",
-      "template": "review-agent",
-      "write_scope": "Integration branch and tests"
+  "templates": {"coder": ["local-coder", "hosted-coder"]},
+  "contracts": {
+    "architecture": {
+      "artifact": "/project/.agents/tasks/job-42/artifacts/cache-contract.md",
+      "baseline": "4bd7121"
     }
   },
   "items": {
     "design": {
-      "role": "designer", "writes": true,
-      "context": "Inspect base 4bd7121 and the Cache requirements in the plan.",
-      "action": "Design invalidation contracts, data flow, responsibilities and checks.",
+      "role": "designer", "writes": true, "depends_on": ["architecture"],
+      "context": "Inspect the approved contract and the Cache requirements in the plan.",
+      "action": "Prepare the invalidation blueprint against integrated code.",
       "done_when": "Trace update and delete through commit and eviction. Supply the five required blueprint sections across Shared and Storage with a worked main-path check."
     }
   },
   "outcomes": {
     "cache": {
-      "design": "design", "write_scope": ["src/cache", "tests/cache"], "sections": ["Storage"],
-      "context": "Start at 4bd7121. Follow the Cache requirements.",
+      "design": "design", "tickets": ["CACHE-17", "CACHE-18"],
+      "write_scope": ["src/cache", "tests/cache"], "sections": ["Storage"],
+      "context": "Follow the Cache requirements.",
       "action": "Wire invalidation into update and delete paths and test both.",
       "done_when": "Reads after update return new values and reads after deletion miss. Report revision and checks."
     }
@@ -72,11 +66,15 @@ Merge these fields into the generated version 5 manifest. Preserve job identity,
 }
 ```
 
-Use `designer` and `reviewer` slot IDs or the orchestrator ID. A separate designer needs a workspace and write scope for the blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a named worker retain that constraint until their briefs are replaced. Use a separate Git worktree for each concurrent writer, including integration. A linked worktree under ignored `.agents/` can run alongside the main checkout. Ordinary subdirectories share the checkout even when ignored. Set `max_parallel` for delegated assignments.
+Use one shared contract for a cohesive design. Its artifact is a project-local snapshot of the agreed architecture, interfaces, invariants and checks with links to the planning sources. Pin the baseline revision. Each key generates a local [independent review stage](roles/reviewer.md#review-shared-design). For separate contracts, declare upstream contract IDs in the consuming contract’s `depends_on`. This propagates revisions through dependent approvals. Each blueprint item must depend directly on its applicable contract stages. Keep implementation dependencies on outcomes separate from shared design dependencies.
+
+Provide a nonempty `tickets` list of tracker IDs, URLs or local references for each outcome. Keep every ticket’s checks in the brief or selected blueprint. Use `job worker add coder-1 --template local-coder` to provision a coding worker when needed. Outcomes take their write scope from the brief. Existing jobs with a pinned worker retain that constraint. Use separate Git worktrees for concurrent writers, including integration. Ordinary subdirectories share the checkout even when ignored. Set `max_parallel` for delegated assignments.
 
 Each design can serve several outcomes. Use absolute `inputs` paths for artifacts and `skills` paths for required task readings. Role guides follow assigned duties automatically. A coder gets the worker guide. A lead who owns design and review gets both guides. Optional `sections` selects exact Markdown heading names and subheadings from the verified blueprint snapshot. Preamble and `Shared` are included. Omit for the full snapshot.
 
-For versions 4 and 5, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
+For example, `job design preview cache --artifact /project/.agents/tasks/job-42/artifacts/cache.md` validates all slices linked to the design and returns the cache brief and its selected draft text. Preview leaves the ledger untouched. It reads the current file each time. Use `job item cache` to inspect the saved snapshot after verification.
+
+For versions 4 and later, `job item <design>` and delegated design assignments include the linked outcome briefs. Both `record-blueprint` and verified designer `resolve` check each outcome’s selected text before saving. Use nonempty Markdown headings named `Architecture`, `Components`, `Interfaces`, `Implementation` and `Verification` as described in the [designer guide](roles/designer.md#prepare-the-blueprint). Previously verified snapshots remain available. Reopen designs that fail substantive review.
 
 Use `depends_on` on outcomes for other outcomes that must be integrated first. Give independent outcomes the same `integration_group` ID for one integration after all reviews. Otherwise the reviewer integrates one outcome at a time. Keep generated stage IDs unique and within 64 characters.
 
@@ -88,10 +86,11 @@ Replace example template names with approved entries from `job templates`. Herdr
 
 | Stage ID | Owner | Verified artifact |
 | --- | --- | --- |
-| `design` | Designer | Absolute blueprint path inside the project |
+| `architecture` | Lead | Contract revision, independent assessment and lead evidence |
+| `design` | Lead | Absolute blueprint path inside the project |
 | `cache` | Coding worker | Candidate revision |
-| `cache.review` | Reviewer | Exact same revision ID recorded for `cache` |
-| `cache.integrate` or `<group>.integrate` | Reviewer | Integrated revision with sources and checks in evidence |
+| `cache.review` | Lead | Exact same revision ID recorded for `cache` |
+| `cache.integrate` or `<group>.integrate` | Lead | Integrated revision with sources and checks in evidence |
 
 `job status` counts integrated outcomes and shows each unfinished outcome's first outstanding stage. `ready` lists dispatch options, `local` lists orchestrator duties. Verified stage commands return `unlocked` for stages whose dependencies just cleared. Check worker availability before dispatch. When `check_context` appears, inspect the terminal and verify the context for that stage. Use `job item <stage>` for dependencies and brief details, `job status --full` for worker context, eligibility reasons and evidence. Use `job sync-checklist` to project verified stages onto linked rows. The orchestrator checks unlinked requirements separately.
 
@@ -147,7 +146,7 @@ Merge assignments when doing so reduces total delivery effort within worker and 
 
 ## Existing jobs
 
-Version 4 retains the saved `<outcome>.approve` brief stage before implementation. Reopen that stage before changing an approved brief. Complete it through the designated reviewer. New jobs go from verified design to implementation to independent review and integration.
+Versions 4 and 5 retain their saved designer and reviewer slots, including delegated review and integration. Use `job resolve` for delegated stages. Version 4 retains the saved `<outcome>.approve` brief stage before implementation. Reopen that stage before changing an approved brief. Complete it through the designated reviewer. Resume existing jobs with their original versions. New jobs require shared contract approval before blueprint verification.
 
 Existing `hc_job.py` commands still work. If a saved opening or reply command points to the previous skill directory, use this skill’s `scripts/team_job.py` with the same manifest path, IDs and arguments.
 

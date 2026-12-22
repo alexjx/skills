@@ -1,8 +1,27 @@
-# Reviewer
+# Lead review and integration
 
-Begin with the completed candidate. Own independent review, integration and verification. Leave implementation and corrections to the coding worker. Avoid progress checks and intermediate feedback.
+## Review shared design
+
+The lead requests an independent assessment before any dependent implementation in version 6. This includes designs supplied by the user. Review shared architecture and consequential contracts once per revision. Individual worker blueprints get lead verification.
+
+1. Run `job design inspect <contract>`. Give a new read-only subagent with no inherited conversation the returned snapshot and revision, the pinned code baseline, upstream contracts from `job item <id>`, user requirements, specification, tickets and acceptance checks. Omit the lead's preferred verdict. Ask it to trace a main path through actual code and identify missing ownership, incompatible interfaces or behavior that cannot be verified. Require concrete evidence and consequences.
+2. Save its assessment as JSON in the job's artifacts directory. Use a new session ID for each review, the exact inspected revision, a verdict of `approve` or `changes`, and nonempty findings including the evidence for a pass. Keep rejected assessments. If a fresh session is unavailable, leave the stage pending. The CLI rejects roster IDs, reused approval sessions and stale revisions. It cannot authenticate the subagent or its context.
+3. Resolve findings against requirements. Discuss material scope changes with the user. Obtain an approving independent assessment of the corrected revision. Record the lead's decision and how findings were addressed with `job design approve <contract> --assessment <absolute-json-path> --evidence '<lead verification and resolution>'`. This command checks the current revision, including upstream approvals. Use `job item <contract>` to retrieve the approved snapshot. Editing a draft never replaces a recorded decision. Use [design revisions](../assignments.md#design-revisions) to change approved work.
+
+An assessment has this shape. Replace the sample values with the actual review result.
+
+```json
+{
+  "reviewer": "session-73",
+  "revision": "<revision from design inspect>",
+  "verdict": "approve",
+  "findings": "Store.update and delete share the commit hook. The read-back test covers eviction on both paths."
+}
+```
 
 ## Review the result
+
+For a completed candidate the lead normally requests a fresh read-only subagent assessment. Supply the ticket, scoped blueprint, base, candidate revision, workspace and acceptance checks, without prior conclusions. Ask for evidence against the planned behavior, including source locations and a reproduction for each finding. The lead evaluates findings, verifies decisive results and owns approval. If a subagent is unavailable, perform the candidate review directly and disclose that limitation. Keep implementation and corrections with the coding worker. Existing delegated reviewers follow the same checks.
 
 1. Locate the exact candidate in the supplied workspace. Compare the full diff with the recorded base, write scope, user instructions and blueprint. Confirm the candidate contains the required changes without relying on uncommitted files. Trace a representative main-path input through the actual entry points, wiring and observable result.
 2. Personally run the decisive planned checks on that revision. Inspect assertions and mocks for skipped or bypassed behavior. For a port, compare the agreed behavior against the pinned source. Record commands, expected and observed results and gaps.

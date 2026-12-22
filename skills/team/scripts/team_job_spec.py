@@ -16,6 +16,7 @@ BLUEPRINT_VERSION = 2
 STAFFING_VERSION = 3
 OUTCOME_VERSION = 4
 DIRECT_REVIEW_VERSION = 5
+CONTRACT_VERSION = 6
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -154,6 +155,7 @@ class Outcome:
     write_scope: str
     sections: tuple[str, ...]
     stages: dict[str, str]
+    tickets: tuple[str, ...] = ()
 
 
 def expand_outcomes(raw, items, slots, version):
@@ -167,7 +169,10 @@ def expand_outcomes(raw, items, slots, version):
     for name, value in raw.items():
         token(name, "outcome ID")
         label = f"outcome {name}"
-        object_fields(value, label, required={"design", "context", "action", "done_when"},
+        required = {"design", "context", "action", "done_when"}
+        if version >= CONTRACT_VERSION:
+            required.add("tickets")
+        object_fields(value, label, required=required,
                       optional={"worker", "write_scope", "inputs", "skills", "sections", "depends_on", "integration_group"})
         design = token(value["design"], "design")
         worker = token(value["worker"], "worker") if "worker" in value else None
@@ -186,7 +191,10 @@ def expand_outcomes(raw, items, slots, version):
         if version < DIRECT_REVIEW_VERSION:
             stages["brief_approval"] = name + ".approve"
         stages.update(implementation=name, review=name + ".review", integration=group + ".integrate")
-        outcomes[name] = Outcome(design, worker, scope, sections, stages)
+        tickets = tuple(nonempty(ref, "ticket reference") for ref in read_list(value.get("tickets", []), "tickets"))
+        if version >= CONTRACT_VERSION and not tickets:
+            raise ValueError(f"{label} needs at least one ticket reference")
+        outcomes[name] = Outcome(design, worker, scope, sections, stages, tickets)
         groups.setdefault(stages["integration"], []).append(name)
 
     def add(ident, definition):
@@ -224,6 +232,30 @@ def expand_outcomes(raw, items, slots, version):
     return outcomes
 
 
+def expand_contracts(raw, items, project):
+    """Compile independent review into the dependency graph used for dispatch and reopening."""
+    if not isinstance(raw, dict):
+        raise ValueError("contracts must be an object keyed by review stage ID")
+    for name, item in items.items():
+        if item.role == "designer" and not set(item.depends_on).intersection(raw):
+            raise ValueError(f"Design {name} must depend on a contract review")
+    for name, value in raw.items():
+        token(name, "contract ID")
+        if name in items:
+            raise ValueError(f"Duplicate stage ID {name}")
+        object_fields(value, f"contract {name}", required={"artifact", "baseline"}, optional={"depends_on"})
+        path = absolute_path(value["artifact"], "contract artifact")
+        if not path.is_relative_to(project):
+            raise ValueError("Store the contract snapshot inside the project")
+        baseline = nonempty(value["baseline"], "contract baseline")
+        deps = read_list(value.get("depends_on", []), "contract dependencies")
+        if any(token(dep, "upstream contract") not in raw for dep in deps):
+            raise ValueError(f"Contract {name} must reference upstream contracts only")
+        items[name] = Item.parse(dict(role="reviewer", inputs=[str(path)], depends_on=deps,
+            context=baseline, action=f"Independently review shared contract {name}",
+            done_when="Record a fresh assessment and lead approval for the exact contract revision."), name)
+
+
 @dataclass(frozen=True)
 class JobSpec:
     job_id: str
@@ -242,6 +274,7 @@ class JobSpec:
     templates: dict[str, tuple[str, ...]] = field(default_factory=dict)
     withdrawn: dict[str, str] = field(default_factory=dict)
     withdrawn_items: frozenset[str] = frozenset()
+    contracts: frozenset[str] = frozenset()
 
     def owner(self, ident):
         if ident in self.outcomes:
@@ -279,9 +312,9 @@ class JobSpec:
                             "job manifest", required={"job_id", "project", "plan",
                                                       "orchestrator", "slots", "items"},
                             optional={"server_config", "watchdog_config", "max_parallel", "version",
-                                      "designer", "reviewer", "outcomes", "templates", "withdrawn"})
+                                      "designer", "reviewer", "outcomes", "templates", "withdrawn", "contracts"})
         version = raw.get("version", 1)
-        if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION, DIRECT_REVIEW_VERSION}:
+        if type(version) is not int or version not in {1, BLUEPRINT_VERSION, STAFFING_VERSION, OUTCOME_VERSION, DIRECT_REVIEW_VERSION, CONTRACT_VERSION}:
             raise ValueError("Unknown job manifest version")
         job_id = token(raw["job_id"], "job_id")
         project = absolute_path(raw["project"], "project")
@@ -321,6 +354,13 @@ class JobSpec:
                 if name != orchestrator and (name not in slots or slots[name].role != role):
                     raise ValueError(f"The designated {role} must be the orchestrator or a {role} slot")
                 owners[role] = name
+        if version >= CONTRACT_VERSION:
+            if any(owner != orchestrator for owner in owners.values()) or any(
+                    slot.role not in {"orchestrator", "coder"} for slot in slots.values()):
+                raise ValueError("The lead owns design and review. Add only coder slots.")
+            owners = dict(designer=orchestrator, reviewer=orchestrator)
+        elif "contracts" in raw:
+            raise ValueError("Contract reviews require version 6")
         items = {token(ident, "item ID"): Item.parse(value, ident) for ident, value in raw["items"].items()}
 
         outcomes = {}
@@ -344,6 +384,8 @@ class JobSpec:
                 if version < DIRECT_REVIEW_VERSION:
                     removed.add(name + ".approve")
             outcomes = expand_outcomes({k: v for k, v in definitions.items() if k not in withdrawn}, items, slots, version)
+            if version >= CONTRACT_VERSION:
+                expand_contracts(raw.get("contracts", {}), items, project)
             # A shared integration can still be active. Other archived IDs retain their history.
             shared = {outcome.stages["integration"] for outcome in outcomes.values()}
             removed.difference_update(shared)
@@ -371,4 +413,4 @@ class JobSpec:
             raise ValueError("max_parallel must be a positive integer")
         return cls(job_id, project, plan, watchdog_config, config, orchestrator, slots, items,
                    max_parallel, version, owners.get("designer"), owners.get("reviewer"), outcomes,
-                   templates, withdrawn, frozenset(removed))
+                   templates, withdrawn, frozenset(removed), frozenset(raw.get("contracts", {})))

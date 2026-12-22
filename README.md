@@ -1,81 +1,58 @@
-# Claude Code Extensions
+# Agent Skills
 
-Custom skills, commands, and agents for Claude Code.
+Reusable software development workflows for Codex, Claude Code, and other coding agents that support `SKILL.md`.
 
-## Structure
+## Choose a skill
 
-```
-.claude/
-  commands/       # Slash commands (*.md files)
-agents/           # Agent configurations
-skills/           # Custom skills
-```
+| Skill | When to use it |
+| --- | --- |
+| [commit](skills/commit/SKILL.md) | Review the working tree, stage related changes, and create an atomic conventional commit. |
+| [execute-plan](skills/execute-plan/SKILL.md) | Carry out a written plan, run independent tasks in parallel where safe, and verify the result. |
+| [handover](skills/handover/SKILL.md) | Turn a multi-step discussion into a brief another agent or person can act on. |
+| [team](skills/team/SKILL.md) | Coordinate a technical lead and coding workers across Herdr terminals, from design review through integration. |
 
-## Usage
+## Install
 
-### Commands
+Use the `skills` CLI with Node.js and `npx`. List the available skills first.
 
-Place `.md` files in `.claude/commands/`. Each file becomes a slash command.
-
-Example: `.claude/commands/review.md` creates the `/review` command.
-
-### Skills
-
-Skills extend Claude's capabilities with specialized knowledge and workflows.
-
-This repository uses the layout expected by the `skills` CLI:
-
-```
-skills/<name>/SKILL.md
-```
-
-List the available skills with:
-
-```bash
+```sh
 npx skills add https://github.com/alexjx/skills/tree/main/skills --list
 ```
 
-Install all skills with:
+Install one skill for Codex or Claude Code.
 
-```bash
-npx skills add https://github.com/alexjx/skills/tree/main/skills --skill '*' -y
+```sh
+npx skills add https://github.com/alexjx/skills/tree/main/skills --agent codex --skill commit
+npx skills add https://github.com/alexjx/skills/tree/main/skills --agent claude-code --skill commit
 ```
 
-Install one skill with:
+To install all four skills, use `--skill '*'`. To use a skill once without installing it, run the following command.
 
-```bash
-npx skills add https://github.com/alexjx/skills/tree/main/skills --skill commit -y
-```
-
-Use a skill without installing it:
-
-```bash
+```sh
 npx skills use https://github.com/alexjx/skills/tree/main/skills --skill commit
 ```
 
-The bundled installer wraps the same local source path:
+## Working with Team
 
-```bash
-./install.sh
+Use `execute-plan` when one agent can drive a written plan. Choose `team` when you want separate coding sessions, a persistent work queue, and review before integration.
+
+Team requires Herdr (`hc`) and `uv`. Start with an existing design and tickets, or use [Matt Pocock’s planning skills](https://github.com/mattpocock/skills) to fill in missing planning work. The lead gets an independent review of shared contracts, prepares detailed implementation briefs, and reviews and integrates the workers’ changes. The project’s tracker holds the specification and tickets. Team’s JSON queue tracks execution.
+
+See the [design readiness guide](skills/team/references/design.md) and [job setup example](skills/team/references/job-schema.md#manifest).
+
+## Local development
+
+Each skill lives in `skills/<name>/SKILL.md`. From a checkout, point the CLI at `./skills` to keep generated agent state out of discovery.
+
+```sh
+npm run skills:list
+npx skills add ./skills --agent codex --skill commit
 ```
 
-Pass any `skills add` options after the script name, for example:
+Run the Team unit tests without a running Herdr instance.
 
-```bash
-./install.sh --agent codex --skill commit -y
+```sh
+uv run --no-project -m unittest discover -s skills/team/tests
 ```
 
-For local development, use `./skills` in place of the HTTPS URL so generated
-agent state under `.agents/` or `.claude/` is not rediscovered as source content.
-
-#### Available Skills
-
-- **agent-harness** - Orchestrate multi-session work with persistent state tracking
-- **commit** - Create atomic commits with conventional commit formatting
-- **execute-plan** - Execute a written implementation plan with dependency analysis and verification
-- **handover** - Consolidate multi-step context into an executable handover document for coding agents, external tool agents, or human operators
-- **team** - Coordinate design, implementation, review, and integration across Herdr terminals with `/team`.
-
-### Agents
-
-Agent configurations for specialized task handling.
+The repository also includes Claude Code configurations for [code review](agents/code-review.md) and [document review](agents/document-review.md), plus an [example slash command](.claude/commands/example.md).

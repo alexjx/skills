@@ -7,9 +7,13 @@ Reusable software development workflows for Codex, Claude Code, and other coding
 | Skill | When to use it |
 | --- | --- |
 | [commit](skills/commit/SKILL.md) | Review the working tree, stage related changes, and create an atomic conventional commit. |
-| [execute-plan](skills/execute-plan/SKILL.md) | Carry out a written plan, run independent tasks in parallel where safe, and verify the result. |
-| [handover](skills/handover/SKILL.md) | Turn a multi-step discussion into a brief another agent or person can act on. |
 | [team](skills/team/SKILL.md) | Coordinate a technical lead and coding workers across Herdr terminals, from design review through integration. |
+
+For handoffs and implementation outside Team, we recommend Matt Pocock’s skills. Install them separately from [mattpocock/skills](https://github.com/mattpocock/skills).
+
+- [handoff](https://github.com/mattpocock/skills/tree/main/skills/productivity/handoff) prepares a summary so a fresh session can continue the work.
+- [implement](https://github.com/mattpocock/skills/tree/main/skills/engineering/implement) builds a feature or fixes an issue from a spec or ticket.
+- [implement-spec](https://github.com/mattpocock/skills/tree/main/skills/engineering/implement-spec) coordinates subagents across a spec’s tickets and integrates their work on one branch.
 
 ## Install
 
@@ -26,7 +30,7 @@ npx skills add https://github.com/alexjx/skills/tree/main/skills --agent codex -
 npx skills add https://github.com/alexjx/skills/tree/main/skills --agent claude-code --skill commit
 ```
 
-To install all four skills, use `--skill '*'`. To use a skill once without installing it, run the following command.
+To install all skills in this repository, use `--skill '*'`. To use a skill once without installing it, run the following command.
 
 ```sh
 npx skills use https://github.com/alexjx/skills/tree/main/skills --skill commit
@@ -34,7 +38,7 @@ npx skills use https://github.com/alexjx/skills/tree/main/skills --skill commit
 
 ## Working with Team
 
-Use `execute-plan` when one agent can drive a written plan. Choose `team` when you want separate coding sessions, a persistent work queue, and review before integration.
+Choose `team` when you want separate coding sessions, a persistent work queue, and review before integration.
 
 Team requires Herdr (`hc`) and `uv`. Start with an existing design and tickets, or use [Matt Pocock’s planning skills](https://github.com/mattpocock/skills) to fill in missing planning work. The lead gets an independent review of shared contracts, prepares detailed implementation briefs, and reviews and integrates the workers’ changes. The project’s tracker holds the specification and tickets. Team’s JSON queue tracks execution.
 
